@@ -1,8 +1,8 @@
 # K24 · 一个整数怎样找到文件，偏移为什么会被孩子推进
 
-从K23继续，图形不是前置。此前write把1和2直接解释成串口；现在用户程序先open一个名字，内核返回当前进程表里的编号，后续读写从这个编号找到文件。先把整个路径放在RAM中，避免第一次学习FD就同时处理磁盘协议。文件在本次启动内跨程序会话保留，QEMU重启后全部丢失。
+L03 里，孩子从继承的 Linux 文件描述符读出 `ab` 后，父亲接着读到了 `cd`。现在把这项能力加进 K23 的 AiriOS。在控制台执行 `run files`，用户程序先打开内核预放的文件 `/seed`，其内容是 `abcdef`。孩子读 `ab`，随后换成 `worker` 读 `cd`，父进程再读 `ef`。三次读取用的是同一个打开文件对象，偏移跟着每次实际读到的字节增加。
 
-本节沿一个实际操作展开：files打开/seed，孩子读ab，exec后的worker读cd，父亲随后从自己的dup编号读ef。它们都在消费同一个打开对象的偏移。另一个/notes用于实际短读写、显式定位、零洞和容量错误。两条路径均由真正的ring3程序发起int80，宿主测试只另外检查算法的边界。
+和 `/seed` 一起写的还有一份可修改的 `/notes`，用来观察短读、显式偏移和写入文件末尾之外的结果。两份文件的字节都存在虚拟机的 RAM 中，因此可以在这次开机里跨程序会话保留。等下一章再接设备，本章的用户程序只需要通过 `int $0x80` 发出请求。
 
 <a id="fd-three-objects"></a>
 ## 名字、打开对象和表项各自持有什么
@@ -124,7 +124,11 @@ void airi_fd_close_all(struct airi_fd_table *table, bool exec_only) { // 多次�
 }
 ```
 
-表项的引用规则齐全后，再实现 open 和 seek。open 同时检查名字、进程表与全局槽，资源齐全才创建或截断；seek 改的是打开对象的 offset，因而会被共享该对象的表项看到。
+### 打开名字时，先拿齐编号和存储位置
+
+`files` 先请求打开 `/notes`，标志包括读、写、创建与截断。下面的 `airi_fd_open()` 会先从节点表找这个名字，再从当前进程找空编号。若编号已用尽，函数从 `empty_fd()` 直接返回 `-24`，即使调用者请求了截断，也还没有改动文件。找到进程编号之外，还要能从 `opened[]` 取到一项空的打开对象；都具备后，才插入名字或将长度改成零。
+
+**继续追加 `airi_fd_open()`。**
 
 <!-- append: kernel/fs/file.c -->
 ```c
@@ -170,6 +174,16 @@ long airi_fd_open(struct airi_fd_table *table, const char *path, unsigned flags)
     table->entries[fd] = (struct airi_fd_entry){file, (flags & AIRI_OPEN_CLOEXEC) != 0}; // 标志按表项保存。
     return fd; // 用户只拿整数。
 }
+```
+
+### 复制编号时，让它继续指向原来的偏移
+
+第一次打开 `/seed` 得到编号 0，编号 1、2 已给终端使用。`airi_fd_dup(table, 0, true)` 找到空的编号 3，将它也指向编号 0 内的 `file`，并把引用数加一。`true` 只存进新表项的 `cloexec`。所以两个编号读到的是相同位置，但孩子成功 `exec` 时只会关闭那个带标志的编号。用 `airi_fd_seek()` 定位时，更新的也是共同打开对象里的 `offset`。
+
+**继续追加复制编号、终端判断和绝对定位。**
+
+<!-- append: kernel/fs/file.c -->
+```c
 long airi_fd_dup(struct airi_fd_table *table, unsigned fd, bool cloexec) { // 不创建新的打开对象。
     struct airi_open_file *file = get(table, fd); // 验证源FD。
     if (!file) // 源已关闭。
@@ -716,6 +730,12 @@ void airi_yield(void) { // 可主动让出，但抢占工作负载不使用它�
 long airi_exec(const char *name) { // 成功进入新_start，只有失败才返回这条旧调用链。
     return call3(7, (uintptr_t)name, 0, 0); // 当前只传程序名，argv由内核建立单项。
 }
+```
+
+**向同一文件追加文件调用。** 打开、关闭、复制、定位和普通读取仍能用三个参数寄存器完成。显式偏移读写还要多传一个参数。例如 `airi_pread(fd, buffer, 8, 0)` 用 RAX 传调用号 15，用 RDI、RSI、RDX 传编号、数组地址、请求字节数，最后用 R10 传偏移 0。内核取到这个位置时，会把它交给文件层，原打开对象中的普通读写偏移保持原值。
+
+<!-- append: labs/airios/libc/syscall.c -->
+```c
 
 static long call4(long number, uint64_t first, uint64_t second, uint64_t third, uint64_t fourth) { // 前三参数与call3相同，显式偏移需要第四槽。
     register uint64_t r10 __asm__("r10") = fourth; // C寄存器变量固定到自有ABI的R10。
@@ -758,7 +778,7 @@ files先检查/notes的六字节初值和pwrite覆盖，再从显式偏移0读8�
 
 worker仍支持K23的独立运行：如果FD0返回−9就没有文件继承场景，沿旧路径退出23。本节以明确的FD0/3布置作为演示协议，不把它当作通用应用猜测文件用途的推荐方法。以后shell通过显式参数或标准输入重定向安排接口。
 
-**新建 `labs/airios/files.c`。** 只有全部真实用户调用成立才输出FILES_USER_OK。
+**新建 `labs/airios/files.c`，先写 `/notes` 的操作。接下来再用同一个栈缓冲读 `/seed`。**
 
 <!-- write: labs/airios/files.c -->
 ```c
@@ -786,6 +806,18 @@ int main(int argc, char **argv) { // 用户入口仍由自己的_start提供。
             return 47; // 防止truncate后的旧内容泄漏。
     if (airi_close((unsigned)fd) || airi_close((unsigned)fd) != -9) // 表项只能释放一次。
         return 48; // 内容仍在目录，打开对象已回收。
+```
+
+### 孩子换了程序，父进程仍继续原来的文件读取
+
+刚才关闭 `/notes` 后，编号 0 空出来。用它打开只读的 `/seed`，再复制出带关闭标志的编号 3。先故意让普通读写入只读字符串，内核应在文件层取字节之前返回 `-14`。这也让接下来的第一次正确读取能从 `a` 开始。
+
+接下来 `fork` 复制两项引用，孩子从编号 0 读出 `ab` 并将偏移推进到 2。`exec("worker")` 后，新的工作程序仍能用编号 0 取到 `cd`。孩子的编号 3 在替换时关闭，父亲自己的编号 3 仍有效，因此父等到退出码 23 后，能用这个编号读取 `ef`。
+
+**继续追加 `/seed` 的父子操作和资源归还，完成 `files.c`。**
+
+<!-- append: labs/airios/files.c -->
+```c
     fd = airi_open("/seed", AIRI_READ); // 槽0应被复用，供exec后的worker辨认本次FD演示。
     long duplicate = airi_dup((unsigned)fd, 1); // 成功exec关闭此表项，父亲的对应表项不受影响。
     if (fd != 0 || duplicate != 3 || airi_read((unsigned)fd, (void *)"readonly", 2) != -14) // 只读用户输出缓冲必须在消费偏移前拒绝。
@@ -1078,8 +1110,8 @@ $(OUT)/user/files.elf: $(USER_COMMON) $(OUT)/user/files.o labs/airios/program.ld
 ./airios run # 在QEMU串口输入programs，再输入run files。
 ```
 
-按既有观察条件，正常启动和 run files 应出现FD_EXEC_OK与FILES_USER_OK，程序退出0。每次用户会话还检查内存恢复与全局打开对象为0。/notes由files自己truncate，因此同一启动内多次运行不会依赖上次内容。/seed的写open返回−13，缺名字读open返回−2，只读用户输出拒绝为−14，第二次close返回−9；这些普通错误都不停止串口命令。
+实际启动日志有 `[FD_EXEC_OK] inherited=0 closed=3 offset=4`。这行是孩子在新映像中读出 `cd` 后写的，所以即使父子各有一份描述符表，两边仍关联同一个已推进到 4 的打开对象。之后 `[FILES_USER_OK]` 由父进程写出，说明它读完 `ef`、看到 EOF 并关闭了自己的两个引用。再次运行 `run files` 仍应退出 0，因为每次开始都会截断 `/notes` 并重新写入内容。
 
 调试时在airi_fd_read前比较parent.files.entries[0].file与child同项，它们应相同；这个对象的offset依次0→2→4→6。用户buffer却由各自页表翻译到不同物理页。GDB需要个人主机可连，尚未连接的停点保留为调试操作，不列为已观察。
 
-Linux接口对照见[open](https://man7.org/linux/man-pages/man2/open.2.html)与[pread](https://man7.org/linux/man-pages/man2/pread.2.html)。L03提供真实Linux父子程序，但当前SSH255，Linux结果仍未验证。下一步把块设备接到独立磁盘实验，RAM文件完成不表示内容已经落盘。
+这里的文件字节由内核数组持有。下一章从一块独立实验盘读取最后一个扇区，先观察设备如何把字节交到 RAM，再为跨启动保存数据做准备。

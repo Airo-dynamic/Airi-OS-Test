@@ -1,6 +1,8 @@
 # K26 · 一条追加记录什么时候才算提交，坏尾怎样恢复
 
-K25 能确认一次扇区请求完成。如果一条记录跨两个扇区，写完第一个后就中断，设备并没有违反单次请求约定，恢复者却不能把半条记录交给应用。因此需要让介质本身保存“这条记录是否完整”的证据，不能只依赖重启就丢失的内存 count。本节把一个payload写成数据扇区和提交扇区，重新从设备读回有效前缀；再真实破坏第二条记录的一位，观察恢复停在第一条，并用新记录替换坏尾。演示只使用实验盘4–7号扇区，结束恢复原字节，RAM文件仍独立。
+K25 启动时在实验盘的最后一个扇区写入字节，从同一个扇区读回，再写回原内容并同步。现在希望在这块盘上依次留下两条记录 `alpha` 和 `beta`。每条记录占两个相邻扇区，前一个保存内容，后一个保存提交信息。假如写完 `beta` 的数据扇区就停止，下次扫描该从哪里确认 `alpha` 仍可读、`beta` 尚未提交？
+
+本章的内核演示使用实验盘的第 4–7 号扇区。第一次扫描读出两条记录。随后演示翻转 `beta` 内容的第一位，再扫描时只找到 `alpha`，于是把 `gamma` 写在 `beta` 原来的位置。主机测试另外枚举了第二次追加中可能停止的设备调用，帮助理解每次同步留下的盘面状态。下一章会沿用这个扫描过程，让用户程序写入一条记录并在另一轮启动后读回。
 
 <a id="journal-format"></a>
 ## 一条记录由什么证明完整
@@ -211,7 +213,7 @@ long airi_journal_read(struct airi_journal *journal, unsigned index, void *paylo
 
 接着append gamma，序号仍为2；再次scan恢复alpha和gamma。最后写回保存的4个扇区并FLUSH，才打印JOURNAL_DEMO_OK。该操作是受控介质位损坏，不是实际拔电；只读盘和已隔离的超时设备明确打印JOURNAL_SKIPPED，不执行写入，也不报告日志成功。
 
-**新建 `kernel/storage/demo.c`。** 设备适配和实验扇区生命周期在这里，不把主机文件改动冒充guest行为。
+**新建 `kernel/storage/demo.c`。** 先写三个适配函数。日志算法接收的 `read`、`write` 和 `flush` 回调依次落到 K25 的 `airi_block_read()`、`airi_block_write()` 和 `airi_block_flush()`。K25 的驱动仍负责借用固定 DMA 缓冲和等待设备完成，日志算法据此判断本次应写下一扇区还是停止。
 
 <!-- write: kernel/storage/demo.c -->
 ```c
@@ -230,6 +232,12 @@ static int flush(void *context) { // 每个提交边界都实际执行VirtIO FLU
     (void)context; // 不需要上下文。
     return airi_block_flush(); // 错误原样交回。
 }
+```
+
+**在同一文件追加 `airi_journal_demo()` 的前半段。** 先检查设备状态，再把原来的第 4–7 号扇区全部复制进 `saved`，随后才清空演示区。清空、扫描和两次追加均经过前面的适配函数。第一次写进去的 `alpha` 占 4、5 两个扇区，`beta` 占 6、7；`airi_journal_scan()` 从第 4 号扇区重新推导两条已提交记录。
+
+<!-- append: kernel/storage/demo.c -->
+```c
 void airi_journal_demo(void) { // 只占用4–7扇区，与后续正式日志区分开。
     if (!airi_block_sectors() || airi_block_readonly()) { // 超时隔离或只读故障镜像不能尝试写演示。
         airi_log("[JOURNAL_SKIPPED] writable_block=0"); // 不伪装日志验证成功。
@@ -248,6 +256,12 @@ void airi_journal_demo(void) { // 只占用4–7扇区，与后续正式日志�
         airi_panic("journal append sequence failed"); // 不只核对内存计数。
     if (airi_journal_scan(&journal, &io, 4, 2) || journal.count != 2 || airi_journal_read(&journal, 1, data, sizeof(data)) != 4 || airi_memcmp(data, "beta", 4)) // 重新从设备恢复，清掉旧内存状态。
         airi_panic("journal committed records did not recover"); // 恢复算法必须实际读盘。
+```
+
+**追加函数的剩余部分。** 这次只改第 6 号扇区偏移 32 的字节，保留第 7 号扇区中的提交信息。数据 CRC 校验失败后，扫描得到 `count=1`，读索引 1 返回 `-2`。再次追加时，`gamma` 使用同一个槽位和序号 2。演示重新读回 `gamma`，最后从 `saved` 写回四个原始扇区并同步。
+
+<!-- append: kernel/storage/demo.c -->
+```c
     if (airi_block_read(6, data)) // 第二条数据扇区。
         airi_panic("journal corruption setup read failed"); // 不修改未知内容。
     data[32] ^= 1; // 模拟已落盘记录的一个payload位损坏，原commit仍保留。
@@ -353,7 +367,7 @@ bool airi_block_readonly(void) { // 单设备配置启动后保持稳定。
 
 这里区分三个模型：进程退出保留内核缓存；QEMU重启保留宿主文件及可能已同步的后端状态；本测试crash丢指定live缓存。真正主机掉电、文件系统错误与设备易失缓存行为未在既有运行中实测，不能把模型通过当作这些环境的持久性结论。
 
-**新建 `tests/unit/journal_test.c`。** 同一算法使用明确后端模型，ASan/UBSan另外检查数组和整数访问。
+**新建 `tests/unit/journal_test.c`。** 先写模型的设备操作。算法的一次写请求改变 `disk.live`，同步请求则把当前 `live` 原样复制进 `disk.durable`。若命中的操作按“副作用后才报错”执行，模型仍更新目标数组，却向算法返回 `-5`。模拟重新启动的 `crash()` 调转复制方向，使接下来的读取只看到 `durable` 中的内容。
 
 <!-- write: tests/unit/journal_test.c -->
 ```c
@@ -391,6 +405,12 @@ static void crash(void) { // 模型掉电丢易失缓存，不修改持久副本
     disk.fail = 0; // 新启动不自动继续旧注入。
     disk.operation = 0; // 单次模型运行独立计数。
 }
+```
+
+**追加测试入口，先检查写入过程的十六个停点。** `main()` 保存一份只含已同步 `alpha` 的 `saved`，每一轮先恢复它，再让 `beta` 的第 1 至 8 次写或同步在改变模型状态的前、后报错。调用方两种情况下都收到 `-5`。如果第 8 次操作已经将提交扇区复制进 `durable`，重新扫描时能找到 `beta`；其余情况下只会找到 `alpha`。每轮都独立读回 `alpha`。
+
+<!-- append: tests/unit/journal_test.c -->
+```c
 int main(void) { // 模型能验证顺序，不替代真实主机掉电实验。
     struct airi_journal_io io = {NULL, read_sector, write_sector, flush, 8}; // 四条记录容量。
     struct airi_journal journal; // 算法缓存对象会在每次scan重新建立。
@@ -412,6 +432,12 @@ int main(void) { // 模型能验证顺序，不替代真实主机掉电实验。
             assert(journal.count == (after && operation == 8 ? 2u : 1u)); // 最后flush已生效但报错时新记录可能存在。
             assert(airi_journal_read(&journal, 0, data, sizeof(data)) == 5 && !airi_memcmp(data, "alpha", 5)); // 每条已确认旧记录必须保留。
         }
+```
+
+**追加测试入口的坏尾和容量验证。** 这次先成功写好三条，再破坏正中间的 `beta`。`old-tail` 自身仍能通过格式检查，但恢复必须在它前面停住。把第二条替换为 `replacement` 后再次模拟重启，确认扫描恢复两条，并检查容量不足、盘面已满时向调用者返回的值。
+
+<!-- append: tests/unit/journal_test.c -->
+```c
     disk = saved; // 正常再建三条记录。
     disk.fail = 0; // 无故障注入。
     assert(!airi_journal_scan(&journal, &io, 0, 4)); // 恢复初始alpha。
@@ -518,6 +544,6 @@ clean:
 ./airios run # 看BLOCK_DEMO_OK之后的JOURNAL_DEMO_OK，再继续串口命令。
 ```
 
-按既有检查条件，正常真实 guest 输出应包含committed=2、corrupt_tail=1、prefix=1、replaced=gamma、restored=1。模型输出的16条故障和真实guest的位损坏分别保存；它们证明各自明确的边界，不互相替代。
+在普通虚拟机的启动输出中，找到 `[BLOCK_DEMO_OK]` 后面的 `[JOURNAL_DEMO_OK] committed=2 corrupt_tail=1 prefix=1 replaced=gamma restored=1`。这依次对应第一次扫描的记录数、遭破坏的第二条、当时留下的一条记录、补写的内容，以及实验扇区已恢复。执行 `test` 时，主机测试另外打印 `PASS journal: 16 crash/error boundaries, uncertain final flush, CRC prefix and no tail resurrection`。切换到只读盘或超时隔离配置，在本章对应的位置应看到 `[JOURNAL_SKIPPED] writable_block=0`。
 
 调试可在每次io.flush前后比较journal.count与目标数据/commit字节。最后commit写出但FLUSH尚未成功时count仍旧；重新scan之后按介质事实重建，不能拿旧count覆盖磁盘。下一节把这个服务接到用户系统调用，并用同一实验盘跨QEMU重新启动验证恢复；当前还没有用户日志接口或跨启动证据。

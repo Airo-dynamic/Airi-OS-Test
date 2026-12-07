@@ -1,6 +1,8 @@
 # L04 · 分散缓冲区、文件缓存与替换名字的同步边界
 
-从K27和L03继续。AiriOS已能从用户程序提交记录并跨QEMU恢复；BOSS与Taishan实际使用的却是Linux文件接口。本节在独立临时目录里执行一次向量写入和EOF短读，观察共享文件映射，尝试预分配与直接I/O，再按文件同步、名称替换、目录同步的顺序发布新版本。所有源码和失败出口给在正文，个人主机不可连接时不拿Mac或guest结果冒充Linux。
+L03 在 Linux 上打开一份文件，子进程从头读出 `ab`，父进程用另一个描述符接着读出 `cd`。两个描述符借用同一个打开对象，因此读动了同一份文件偏移。现在仍从一份七字节的小文件开始，但希望一次读取时可以把一部分放进两字节的数组，其余放进另一个数组，两个描述符共享的偏移还要留在原处。
+
+本章会在 Linux 的临时目录里实际做这次读取。接下来把同一份文件映射到进程内存中，比较普通读取和映射写入看到的字节。最后保留打开的旧文件，另写一个新文件并替换目录中的名字，观察旧 FD 和同名新文件为什么能各自读出不同内容。K27 的两次 QEMU 进程重启和本章的文件同步实验各有自己的边界，本章用 `strace` 留下 Linux 实际接收的调用、顺序和返回值。
 
 <a id="linux-vector-io"></a>
 ## 返回五字节，具体填到了哪一段
@@ -11,9 +13,7 @@
 
 短读已经表明“请求总长”不等于“完成总长”。写入循环也必须从完成位置继续，否则重交原向量会重复前缀。pwritev_all 先复制 iovec 描述数组，仍借调用者原数据。正返回n后，先越过完整消费的段，再前移当前部分段的iov_base并缩短iov_len，同时显式offset只加n。零长度段直接跳过；−1且errno=EINTR才重试未完成范围，正短返回则必须先消费实际前缀。本轮EOF短读是真正的短成功，七字节普通文件写入不宣称一定触发短写。
 
-**新建 `labs/linux/p4`。** Linux完整实现位于平台条件的Linux分支；Mac只编译并运行拒绝分支返回77，不能据此声称Linux分支已经编译。
-
-**新建 `labs/linux/p4/io.c`。** 核心向量、缓存、信号和同步路径必须通过；直接I/O与预分配能力按实际FS分别报告。
+**新建 `labs/linux/p4/io.c`。** 先写平台分支、错误报告和普通写入循环。在 Linux 分支里，`write_all()` 每次读取 `write()` 的返回值，只把地址前移实际写出的字节数。如果调用在开始写入前被信号打断，`write()` 返回 `-1` 并设置 `errno=EINTR`，循环仍提交原来的未完成部分。下一段处理的向量写入也遵循同一个原则，只是它要从多段数组中找到余下的位置。
 
 <!-- write: labs/linux/p4/io.c -->
 ```c
@@ -57,6 +57,12 @@ static void write_all(int fd, const char *data, size_t bytes) { // 准备小文�
         bytes -= (size_t)n; // 只扣已完成数。
     }
 }
+```
+
+**追加 `pwritev_all()`。** 一次调用拿到的是数组每段的起始地址和长度。例如本章传入长度依次为 3、0、4 的三段。若调用完成 7 字节，循环越过这三项；如果只完成 5，循环跳过前两项，再把第三项的地址向前移 2、长度减到 2，下一次从文件偏移 5 继续。修改的是函数内部复制的 `vectors` 数组，原来传入的三个地址和长度仍可由调用方使用。
+
+<!-- append: labs/linux/p4/io.c -->
+```c
 static void pwritev_all(int fd, const struct iovec *source, int count, off_t offset) { // 更新自己的iovec副本，不破坏调用者数组。
     struct iovec vectors[4]; // 本实验最多四段，容量有界。
     expect(count > 0 && count <= 4, "iovec count outside experiment budget"); // 不复制越界数组。
@@ -131,9 +137,7 @@ static void observe_eintr(void) { // 管道保留写端但不写，read必然等
 
 先给这项选择一个位置。普通文件的缓冲 I/O 通过 Linux 管理的文件页缓存交接数据：读可以从已有缓存页取内容，写也可能先改变缓存页，之后再由同步或回写推进到后端。应用数组与这些缓存页仍是两份对象，write 返回以后不能只凭返回值判断持久性。
 
-有的存储程序已经维护自己的数据缓存，希望减少与文件页缓存的重复。O_DIRECT 请求尽量减小这层缓存的影响，让文件 I/O 直接面向用户缓冲；代价之一是应用必须遵守当前文件要求的地址、长度与偏移约束。它仍由 Linux 文件系统和设备栈处理，也不等于绕过所有设备缓存或取得落盘保证。这里另开 direct 文件，使这项观察与后面的 data 共享映射实验分开。[文件页缓存](https://docs.kernel.org/mm/page_cache.html)、[open 的 O_DIRECT 合同](https://man7.org/linux/man-pages/man2/open.2.html)给出这些边界。
-
-若应用选择这条路径，缓冲地址、长度和文件偏移还要满足后端约束；这不是把普通 write 换一个标志就必然成立。O_DIRECT 的约束来自实际文件系统，不能统一猜成512或4096。先打开独立direct文件，用statx的STATX_DIOALIGN查询内存和偏移对齐；头文件、内核或文件系统未提供字段时标DIRECT_UNVERIFIED。对齐值有效后再posix_memalign，内存分配至少多留一字节，确保后面的错开地址请求仍在已分配范围内。
+有的存储程序已经在用户空间保留自己的数据缓存，希望减少与文件页缓存的重复。`O_DIRECT` 请求减小文件页缓存的影响，文件系统仍负责处理请求，也仍可能经过设备缓存。下面另开 `direct` 文件，并用 `statx(..., STATX_DIOALIGN, ...)` 询问这个文件要求的内存和偏移对齐。如果头文件、内核或文件系统未提供对齐值，函数就报告 `DIRECT_UNVERIFIED`。得到对齐值后，才用 `posix_memalign()` 分配缓冲，另多留一字节，让后续错开一个字节的请求仍落在已分配的内存中。
 
 对齐写要完整写出一个要求的单位，再把地址错开一字节观察返回值。若地址对齐要求为1，错开并不违反要求；有些文件系统也可能对不合要求的请求回退缓冲路径。因此记录实际返回和errno，不硬造统一EINVAL。O_DIRECT不替代fsync，也不能仅凭一次成功断言所有缓存完全绕过。
 
@@ -447,12 +451,16 @@ subprocess.run(['scp','-q','-o','BatchMode=yes','-o','ConnectTimeout=10',  # scp
 ```
 
 
+从阶段工作区根目录出发，在装有 C 编译器和 `strace` 的 x86-64 Linux 上进入实验目录再运行。脚本从当前目录找 `io.c`。
+
 ```sh
-./airios linux-lab --phase p4 # 在个人Linux主机运行完整路径并取回真实证据。
+( cd labs/linux/p4 && sh run.sh )
 ```
 
-2026-10-15 的既有个人主机连接返回SSH255，仍为verified=false；Linux分支编译、程序结果、strace、直接I/O及文件系统能力均未验证。Mac只通过拒绝分支编译和返回77，Shell 语法检查通过。连接失败日志保留于artifacts/linux-p4/connection.log，不伪造上面描述的预期结果。
+本机运行得到 `[VECTOR_OK] requested=10 returned=5 first=cd second_prefix=efg offset=3`。在 `labs/linux/p4/artifacts/syscalls.log` 对照该次 `preadv` 的偏移 2、两段长度 2 和 8，以及返回值 5。此后的 `read` 被实际送达的 `SIGALRM` 打断，并打印 `[EINTR_OK]`。替换文件时，跟踪依次出现新文件的 `fsync`、`renameat` 和目录的 `fsync`，程序读到 `open_old=old path_new=new`。
 
-连接可用时，VECTOR_OK应记录请求10返回5和偏移3；PAGE_CACHE_OK记录共享映射当前可见与驻留；EINTR_OK必须来自真信号；REPLACE_OK显示旧FD与新名字分开。DIRECT_OK与PREALLOC_OK是否出现取决于实际能力，缺失必须有明确未验证原因。
+本轮程序在 `/tmp` 的临时文件系统成功预分配 2 MiB。它能打开带 `O_DIRECT` 的文件，但查询未取得对齐字段，因此跳过实际直接读写，结果为 `direct_verified=false`。如果遇到编译或运行失败，先看 `artifacts/environment.txt` 里的工具和文件系统，再看 `io.log` 的退出位置；`result.json` 会保留本轮初始的 `passed:false`。整个实验在主机持续运行的条件下完成。
+
+在非 Linux 开发机上，可以用 `./airios linux-lab --phase p4` 把同一实验发给配置好的个人 Linux 主机，结果保存在 `artifacts/linux-p4`。若脚本报告 SSH 连接失败，先查看其中的 `connection.log`；这次本机复核直接执行了实验，未重新运行 SSH 传输。
 
 依据为[向量I/O](https://man7.org/linux/man-pages/man2/readv.2.html)、[statx](https://man7.org/linux/man-pages/man2/statx.2.html)、[posix_fallocate](https://man7.org/linux/man-pages/man3/posix_fallocate.3.html)、[msync](https://man7.org/linux/man-pages/man2/msync.2.html)、[信号安全调用](https://man7.org/linux/man-pages/man7/signal-safety.7.html)、[fsync](https://man7.org/linux/man-pages/man2/fsync.2.html)与[rename](https://man7.org/linux/man-pages/man2/rename.2.html)。后续回到BOSS的分散缓冲区和Taishan文件创建路径时，分别核对实际返回数、地址/长度/偏移对齐，以及数据和名称各自的同步位置。

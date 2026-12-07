@@ -1,6 +1,6 @@
 # K25 · 把一个扇区请求交给设备，再确认谁完成了它
 
-K24 的 /notes 可以跨程序保留，但内容仍在 guest RAM 中，关闭 QEMU 就消失。要跨启动保存，最终需要把内容交给设备；文件名和共享偏移并不能直接告诉设备该访问哪个扇区。本章先独立建立这段交接：读取实验盘最后一个扇区、写入可辨认模式、实际读回比较、恢复原扇区，再请求FLUSH。这样可以把文件偏移与设备扇区、CPU指针与DMA地址、队列发布与设备完成分别看清。
+K24 的 `/notes` 可以在一次启动中反复读取，因为它的字节保存在内核 RAM 中。关闭 QEMU 后还想找回内容，就要把一份字节交给磁盘。先从主机上的 `disk.raw` 做一次可见的观察。QEMU 将它接为 8 MiB 的实验盘，内核读最后一个扇区，保存旧值，再写一组可辨认的字节。等设备真的读回这组字节，内核才恢复原内容并请求同步。
 
 固定硬件为QEMU q35、bus0上的legacy VirtIO PCI块设备，无MSI-X、单请求队列。设备接口参考[VirtIO 1.3规范](https://docs.oasis-open.org/virtio/virtio/v1.3/virtio-v1.3.html)中legacy PCI、split virtqueue和block device部分；本驱动选择该规范仍定义的legacy接口，不实现现代capability/MMIO transport、IOMMU、多队列或设备中断完成。
 
@@ -147,6 +147,12 @@ static int stop(int error) { // 超时和坏完成后先撤销设备运行资格
 
 静态队列和请求的位置已有确定存储，但设备还未获知它们。接着实现初始化：枚举 PCI、协商能力、计算环的实际布局并写入 QueuePFN，最后才把 ready 设为真。只给数组赋值不会自动让设备找到它。
 
+### 从实际 PCI 位置读出设备功能
+
+本次正常启动的 `[BLOCK_READY]` 报告设备在 `0:3.0`，端口基址是 `0x6000`。下面先通过 PCI 枚举找到这个设备的 BAR，再用其中的端口地址重置和确认设备。协商时只读低 32 个特征位，并保留驱动能够处理的只读状态与 FLUSH。
+
+**开始追加初始化函数，下一段接上队列布局。**
+
 <!-- append: kernel/drivers/virtio_block.c -->
 ```c
 int airi_block_init(const AiriBootInfo *info) { // 仅启动时调用，不支持热插拔和再次初始化。
@@ -174,6 +180,16 @@ int airi_block_init(const AiriBootInfo *info) { // 仅启动时调用，不支�
     readonly = (features & (1u << 5)) != 0; // 只读设备不能尝试写。
     can_flush = (features & (1u << 9)) != 0; // 仅协商真正理解的RO与FLUSH。
     airi_out32(io + 4, features & ((1u << 5) | (1u << 9))); // 不选择indirect、event_idx或多队列。
+```
+
+### 给设备一份它能直接访问的队列
+
+机器实际给出的队列大小为 256，所以 16 字节一个的描述符恰好占 4096 字节。`available` 紧随其后，`used_offset` 将下一部分对齐到 8192，三块都在静态数组中。驱动将这个数组的物理地址除以 4096 得到页号，写进队列寄存器，设备才知道以后到哪里读描述符、到哪里写完成记录。随后读取容量 16384，演示选的最后一个扇区就是编号 16383。
+
+**继续追加队列布局、容量读取和初始化返回。**
+
+<!-- append: kernel/drivers/virtio_block.c -->
+```c
     airi_out16(io + 14, 0); // 只配置请求队列0。
     queue_size = airi_in16(io + 12); // legacy队列大小不能由驱动缩小。
     if (queue_size < 3 || queue_size > 256 || (queue_size & (queue_size - 1))) // ring索引与静态三页预算要求有效2的幂。
@@ -250,6 +266,16 @@ static int perform(uint32_t type, uint64_t sector, void *buffer) { // 单队列�
     __atomic_thread_fence(__ATOMIC_SEQ_CST); // 发布idx在端口通知之前对设备可见。
     airi_out16(io + 16, 0); // 通知队列0有请求。
 #endif // 故障分支仍有真实时间上限。
+```
+
+### 根据完成环决定是否可以交还缓冲
+
+以读第 16383 扇区为例，设备已经看到从编号 0 开始的描述符链。直到 `used[1]` 与驱动已消费的 `used_index` 不同，驱动才去看当前完成槽。成功的读请求应返回链首 `id=0`，写入 512 字节数据和一个状态字节，所以 `completion.length` 必须为 513。都成立才将数据复制到调用者的 `before`，随后清除 `busy`。超时或不合规的完成会关闭这条设备通路，保留静态的 DMA 区域，以免把它交给别的用途。
+
+**继续追加等待、完成验证和归还请求区域，闭合 `perform()`。**
+
+<!-- append: kernel/drivers/virtio_block.c -->
+```c
     uint64_t deadline = airi_timer_ticks() + 200; // 真实100Hz IRQ，最多约两秒等待。
     while (used[1] == used_index) { // 设备先写数据/状态，最后发布used.idx。
         if (airi_timer_ticks() >= deadline) { // 不是按忙循环次数估算时间。
@@ -628,7 +654,14 @@ def compilation_database():  # 从 Make 干跑输出收集每个C/汇编文件�
 ./airios run --profile block-missing # 枚举失败，打印error=-19和具体PANIC。
 ```
 
-按当前观察条件，正常串口 BLOCK_READY 应显示实际PCI位置、queue、sectors=16384、readonly=0和flush=1。BLOCK_DEMO_OK只在模式写入、读回比较、原扇区恢复、FLUSH和范围拒绝全部完成后出现。三个故障标记不能和正常成功混用，所有自动等待有上界，过早退出也失败。
+正常配置的本次串口结果如下。第一行来自容量和队列已准备好的位置，第二行说明模式写入后已逐字节读回、恢复原内容并同步，也观察到越界扇区的 `-22`。
+
+```text
+[BLOCK_READY] pci=0:3.0 io=0x6000 queue=256 sectors=16384 readonly=0 flush=1
+[BLOCK_DEMO_OK] read=1 write=1 flush=1 range=-22 restored=1
+```
+
+只读配置得到 `[BLOCK_READONLY_OK] read=1 write=-30`。漏发布配置已经发现设备，也报告了 `BLOCK_READY`，但等待后返回 `-110`，下一次调用得到 `-5`。缺盘配置还在 PCI 枚举阶段就得到 `[BLOCK_INIT_ERROR] error=-19`，因此没有队列或扇区结果。查故障时可先用这三种输出区分是找不到设备、设备不允许写入，还是已有队列却没有等到完成。
 
 调试可在available[1]发布前看链0→1→2、request_physical和三个设备方向，再在used[1]变化后看completion.id=0。设备给回的id是描述符链身份，不是用户PID或提交顺序推断。后续多个请求也必须各自关联身份。
 

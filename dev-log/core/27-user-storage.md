@@ -1,6 +1,8 @@
 # K27 · 用户提交一条记录，重启后由新内核重新找回来
 
-K26 在同一次启动中写入、扫描并恢复演示扇区。即使结果正确，也还可能依赖这次内核持有的对象。现在让用户 storage 提交记录，结束整个 QEMU，再由全新的内核运行 recover：新内核拿不到旧 count，必须重新读取介质才能知道上一条记录是否存在。本节把正式日志放在16–143号扇区，启动时只scan；用户显式run storage才追加一条固定记录，run recover只读最后一条。两个独立QEMU进程随后使用同一个实验盘，第二个内核没有第一个内核的count或用户页，只能从盘重新恢复。
+K26 的内核在启动期间把 `alpha` 写进演示扇区，又从盘上重新读了出来。本章把写入交给串口上的一条命令。输入 `run storage` 后，内核启动一个用户程序，程序把 `airios: durable request` 的 23 个字节提交到日志，读回原文，然后退出。关掉 QEMU，再用同一块实验盘启动，启动输出里的 `count` 会从 0 变成 1。输入 `run recover`，新启动的内核应当能把原记录交给另一个用户进程。
+
+两次启动的 RAM 各自独立，跨越这条边界的是实验盘。前章的演示仍在第 4–7 号扇区完成并恢复原字节，本章的用户日志占第 16–143 号扇区。启动扫描只读取这片区域。下面先建立负责扫描的内核服务，再把同一条记录从用户缓冲区送过系统调用，最后让主机脚本重复串口输入和重启过程。
 
 <a id="storage-service"></a>
 ## 内核拥有日志，用户只拿序号和内容
@@ -262,7 +264,7 @@ long airi_log_count(void); // 已恢复有效前缀，错误为负。
 #endif // 结束包含保护。
 ```
 
-**更新用户包装。** 沿既有int80三个参数约定进入新服务。
+**先用下面的第一段替换 `labs/airios/libc/syscall.c`，再按顺序追加两段。** 前两段恢复现有包装函数。用户程序在第三段调用的 `call3()` 在这里定义，它把调用号送进 RAX，三个参数分别送进 RDI、RSI 和 RDX。执行 `int $0x80` 时，CPU 切换到内核，`user.c` 根据保存下来的寄存器分派。恢复用户现场时，原本装调用号的 RAX 已经装入结果。
 
 <!-- write: labs/airios/libc/syscall.c -->
 ```c
@@ -304,6 +306,12 @@ void airi_yield(void) { // 可主动让出，但抢占工作负载不使用它�
 long airi_exec(const char *name) { // 成功进入新_start，只有失败才返回这条旧调用链。
     return call3(7, (uintptr_t)name, 0, 0); // 当前只传程序名，argv由内核建立单项。
 }
+```
+
+**追加原有文件包装。** K24 对 FD 进行的显式偏移读写继续通过 `call4()` 使用 R10。到这里文件调用 10–16 已齐全，后面三个日志调用使用不同编号，调用者也无须先打开一个 FD。
+
+<!-- append: labs/airios/libc/syscall.c -->
+```c
 
 static long call4(long number, uint64_t first, uint64_t second, uint64_t third, uint64_t fourth) { // 前三参数与call3相同，显式偏移需要第四槽。
     register uint64_t r10 __asm__("r10") = fourth; // C寄存器变量固定到自有ABI的R10。
@@ -331,6 +339,12 @@ long airi_pread(unsigned fd, void *buffer, size_t bytes, uint64_t offset) { // �
 long airi_pwrite(unsigned fd, const void *buffer, size_t bytes, uint64_t offset) { // 与pread使用同一第四参数约定。
     return call4(16, fd, (uintptr_t)buffer, bytes, offset); // 写也可能短于请求。
 }
+```
+
+**追加本章的三个包装。** 在空盘上调用 `airi_log_append(message, 23)` 时，17 是 RAX 里的调用号，`message` 的用户虚拟地址进 RDI，23 进 RSI。内核验证这段地址、复制字节并完成两扇区提交后，RAX 返回序号 1。下一次调用 `airi_log_read(0, buffer, 64)` 则请求索引 0，由内核将原来的 23 字节复制回用户数组，并在 RAX 返回 23。
+
+<!-- append: labs/airios/libc/syscall.c -->
+```c
 
 long airi_log_append(const void *data, size_t bytes) { // 同步记录提交，不等同普通FD写。
     return call3(17, (uintptr_t)data, bytes, 0); // 数据和commit同步后才返回sequence。
@@ -572,7 +586,7 @@ scratch 演示之后扫描正式区；真实错误停止，不能当空盘继续
 
 这里调用terminate属于受控QEMU进程结束，宿主仍运行，后端也可能在结束期间处理缓存；因此它证明跨VM进程恢复，并不独立证明没有FLUSH时会丢哪些数据。写入顺序的故障边界仍由K26明确的live/durable模型验证，真实主机掉电没有执行。
 
-**新建 `scripts/storage_test.py`。** 进程、端点、串口与结果都按本轮生命周期清理，成功必须来自两个真实guest。
+**新建 `scripts/storage_test.py`。** 测试入口 `check_storage_restart()` 先准备专用目录和结果文件。只允许替换该目录里上次留下的普通 8 MiB 文件。接下来的 `boot_once()` 两次都交给 `command()` 同一个 `work`，而每轮单独建立串口、QMP 控制端点和日志。QMP 的 `cont` 让停住的 CPU 启动，UART 接收连接必须先准备好，否则可能漏掉早期扫描输出。
 
 <!-- write: scripts/storage_test.py -->
 ```python
@@ -618,6 +632,12 @@ def check_storage_restart(profile='normal'): # 对当前构建正常或图形正
                     wire.connect(str(uart)) # CPU仍暂停，早期输出不会丢失。
                     wire.setblocking(False) # 暂无字节不阻塞整个控制循环。
                     qmp_execute(qmp, 'cont') # 接收端存在后继续CPU。
+```
+
+**在 `boot_once()` 的 `try` 内继续追加读取和等待。** `output()` 把本轮 UART 的字节追加到 `data` 并写入当轮的日志。上次循环可能只收到半行，`wait()` 需要看到行末换行才判定匹配。它还接受一个 `offset`，后面发送命令时会用这个参数限定可匹配的新输出范围。先等到 `[AIRI_P3_READY]`，再从同一份启动输出确认本轮扫描读出了预期记录数。
+
+<!-- append: scripts/storage_test.py -->
+```python
                     def output(): # 累积本次所有已到设备字节。
                         while True: # 取到当前无更多数据为止。
                             try: # 非阻塞接收暂时无数据是正常情况。
@@ -643,6 +663,12 @@ def check_storage_restart(profile='normal'): # 对当前构建正常或图形正
                         raise RuntimeError(f'Restart test timed out: {marker}; see {serial}') # 明确失败文件。
                     text = wait('[AIRI_P3_READY] ') # 全部初始化和用户演示结束后才输入。
                     assert kernel_marker in text and '[AIRI_PANIC]' not in text # 当前新CPU必须扫描出指定前缀。
+```
+
+**追加一次命令的完成与回收。** 记下启动输出的长度，发送带换行的 `run storage` 或 `run recover`。等到 `commands=1` 后，在偏移之后的文本检查属于这次用户运行的标记。找不到标记或者 QEMU 提前退出时，也会进入 `finally`，关闭串口并等待该 QEMU 被回收。只有这样下一次启动才能接手同一块盘。
+
+<!-- append: scripts/storage_test.py -->
+```python
                     offset = len(text) # 用户命令只消费之后的新输出。
                     wire.sendall((request + '\n').encode()) # 通过实际UART提交控制台命令。
                     text = wait('[CONSOLE_UPDATE] view=0 commands=1 page=0', offset) # 等命令与用户会话全部收拢。
@@ -656,6 +682,12 @@ def check_storage_restart(profile='normal'): # 对当前构建正常或图形正
                     except subprocess.TimeoutExpired: # QEMU未及时退出。
                         process.kill() # 强制结束本测试子进程。
                         process.wait() # 不遗留僵尸。
+```
+
+**回到 `check_storage_restart()` 的缩进，追加两次实际启动。** 第一轮要看到 `count=0`，并以写入后读回的 `[STORAGE_USER_OK]` 完成。第一台 QEMU 完全结束后，第二轮要看到 `count=1`，并以 `[RECOVERY_USER_OK]` 完成。任何一步失败都不会走到写入 `passed: true` 的位置，届时从对应的 `first.log` 或 `second.log` 辨认停在哪次启动。
+
+<!-- append: scripts/storage_test.py -->
+```python
     boot_once('first', '[STORAGE_RECOVERED] count=0 truncated=0', 'run storage', '[STORAGE_USER_OK]') # 空盘上由用户实际追加并同步。
     boot_once('second', '[STORAGE_RECOVERED] count=1 truncated=0', 'run recover', '[RECOVERY_USER_OK]') # 新CPU和新内存从同一盘恢复。
     result = {'passed':True, 'profile':profile, 'boots':2, 'recovered_records':1, 'seconds':round(time.monotonic() - started, 2), 'model':'QEMU process restart, not physical power loss'} # 只记录实际完成的模型。
@@ -746,6 +778,6 @@ PROFILES=('normal','no-framebuffer','missing-memory','edit-experiment','trap-fat
 ./airios run # 输入run storage，完成后输入run recover。
 ```
 
-正常run storage显示STORAGE_REQUEST、STORAGE_USER_ERRORS_OK、STORAGE_USER_OK，并返回0；run recover显示RECOVERY_USER_OK。Ctrl-A后X退出，再运行同一默认run配置（其盘为artifacts/interactive-normal/disk.raw），STORAGE_RECOVERED应从该目录的disk.raw扫描出已有count。不要删除对应artifacts/interactive-normal目录，否则也会删除实验盘。
+普通虚拟机启动后，等到 `airi>` 再输入 `run storage`。用户程序先验证三次无效请求，内核接到有效追加时打印 `[STORAGE_REQUEST] … operation=append bytes=23 wait=kernel`，读回成功后用户程序打印 `[STORAGE_USER_OK] append=committed read=verified`，控制台最后报告退出码 0。随后可输入 `run recover`，看到 `[RECOVERY_USER_OK] last_record=verified`。按 Ctrl+A 再按 x 退出，重新运行同一配置。默认实验盘是 `artifacts/interactive-normal/disk.raw`，保留该文件，才能在下一次启动的 `[STORAGE_RECOVERED]` 里看到原有数量。以前运行过本实验时，计数会从已有值增加 1。
 
-自动恢复证据在artifacts/storage-restart-normal，first.log和second.log分别保存全新内核的输出，result.json只在两次都成功时标passed。当前链已贯通“用户库→系统调用→校验日志→块请求→设备完成→用户继续”，同步等待尚未让其他用户任务继续；后续管道与异步阶段将改变这个等待位置。
+自动运行另用 `artifacts/storage-restart-normal`。实际的 `first.log` 从 `count=0 truncated=0` 走到 `[STORAGE_USER_OK]`，`second.log` 从 `count=1 truncated=0` 走到 `[RECOVERY_USER_OK]`；`result.json` 记录 `boots=2` 与 `recovered_records=1`。若第一轮停在用户请求之前，先看盘的初始扫描；若第二轮已打印 `count=1` 但还没有读回标记，继续查看用户程序的退出码，判断是进入系统调用失败还是返回内容不符。写入这条记录时，内核同步等待 VirtIO 完成，用户程序恢复后才继续校验。下一章会把等待放在另一条数据路线上，让管道读端停住，直到另一个任务写入数据。
