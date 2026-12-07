@@ -271,7 +271,7 @@
         "scripts/tools.py": "925832d46a39fc82f51c8162b31735b388b8a43d5453843c606fc072096f9b08"
       },
       "commands": [
-        "mkdir -p build  # 创建本学习目录的产物目录，已有目录可复用\ncc -std=c11 -O0 -g -Wall -Wextra -Werror -Iinclude labs/tutorial/console.c kernel/console/console.c kernel/lib/base.c kernel/boot/info.c  -o build/probe  # 按当前检查点源码链接主机观察程序，-I提供接口目录，-o指定输出文件\n./build/probe  # 运行刚构建的本检查点观察程序，退出码和输出共同核对结果"
+        "sh -eu <<'SH'  # 编译失败时结束本次观察，避免运行旧的 build/probe\nmkdir -p build  # 创建本学习目录的产物目录，已有目录可复用\ncc -std=c11 -O0 -g -Wall -Wextra -Werror -Iinclude labs/tutorial/console.c kernel/console/console.c kernel/lib/base.c kernel/boot/info.c  -o build/probe  # 按当前检查点源码链接主机观察程序，-I提供接口目录，-o指定输出文件\n./build/probe  # 运行刚构建的本检查点观察程序，退出码和输出共同核对结果\nSH"
       ],
       "reader": ".codex/teaching/readers/09.yaml"
     },
@@ -314,7 +314,7 @@
         "scripts/tools.py": "925832d46a39fc82f51c8162b31735b388b8a43d5453843c606fc072096f9b08"
       },
       "commands": [
-        "# 通过声明的PYTHONPATH从本学习目录导入构建模块，再执行下方Python命令\nPYTHONPATH=scripts python3 - <<'PY'  # 仅此进程从 scripts 查找模块，单引号阻止 Shell 展开随后 Python 文本\nimport subprocess  # 导入子进程接口，用于执行本次构建\nfrom tools import make_command  # 取得带已查明工具路径的Make参数构造函数\nsubprocess.run(make_command(target='all'), check=True)  # 构造all目标并执行，非零退出码使本轮操作失败\nPY\npython3 scripts/first_boot.py  # 启动独立QEMU并等完整启动成功标记\npython3 scripts/first_input.py  # 启动另一份QEMU，通过真实UART提交六条命令并等最终完成记录"
+        "sh -eu <<'SH'  # 构建失败时结束本次观察，避免启动旧的 ISO\n# 通过声明的PYTHONPATH从本学习目录导入构建模块，再执行下方Python命令\nPYTHONPATH=scripts python3 - <<'PY'  # 仅此进程从 scripts 查找模块，单引号阻止 Shell 展开随后 Python 文本\nimport subprocess  # 导入子进程接口，用于执行本次构建\nfrom tools import make_command  # 取得带已查明工具路径的Make参数构造函数\nsubprocess.run(make_command(target='all'), check=True)  # 构造all目标并执行，非零退出码使本轮操作失败\nPY\npython3 scripts/first_boot.py  # 启动独立QEMU并等完整启动成功标记\npython3 scripts/first_input.py  # 启动另一份QEMU，通过真实UART提交六条命令并等最终完成记录\nSH"
       ],
       "reader": ".codex/teaching/readers/10.yaml"
     },

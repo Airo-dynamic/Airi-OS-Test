@@ -1,10 +1,10 @@
 # 09 · 先让普通字符成为一条可执行命令
 
-启动入口打印地图后就停下，无法再回答一次查询。现在保留一份会话状态，让 m、e、m 和回车先后进入，回车才触发 mem 查询；查询结果还要留下，稍后交给串口发送。先在主机送入同样事件，设备输入下一章再接入。
+第 08 章开机时会打印完整地图，打印完就停下来。要在终端按需查看可用量，我们希望能输入 `mem`，按回车后看到一份按用途汇总的数字。本章先在主机上运行一份观察程序，让它逐个送入 `m`、`e`、`m` 和换行。等这条命令可以生成文字，第 10 章再让真实的虚拟串口提供这些字节，并把输出发回终端。
 
 <a id="console-state"></a>
 
-控制台在这里是保存命令与结果的程序对象，既不是 UART 设备，也不需要先有窗口。第一次调用后 input 为 `m\0`，三次后为 `mem\0`，此时没有查询；第四次回车将它当作完整命令执行。因而正在编辑的输入、已提交的历史与产生的输出不能共用同一块空间。
+控制台会话由一个 `struct airi_console` 对象持有。每次调用 `airi_console_key()` 都传入同一个对象地址。收到第一个字符后，`input` 保存 `m\0`；三次后保存 `mem\0`。第四次送入换行时，函数才用这串文字查询启动地图，并把命令副本保存到历史，把查询结果追加到输出环。下一次输入从清空后的 `input` 开始，先前的历史和结果仍可读取。
 
 <a id="console-theme"></a>
 
@@ -18,7 +18,7 @@ lines 另保存 256 行、每行 128 字节。total_lines 累计逻辑行号，l
 
 普通 ASCII 字符在 0..127，方向键等功能事件从 256 起编号。view 选择终端、内存、设备或日志，scroll 和 map_page 保存浏览位置。串口当前只输出生成的文字，不根据这些字段重新画屏；图形消费者以后可以读取同一模型。
 
-**新建 `include/airi/console.h`：**
+**新建 `include/airi/console.h`，先写容量和事件编号。头文件将在下一段闭合。**
 
 <a id="code-include-airi-console-h-1"></a>
 
@@ -43,6 +43,14 @@ enum airi_key {  // 按顺序编号当前airi_key可接受的状态或事件
     AIRI_KEY_F4,    // 切到Journal的逻辑事件
     AIRI_KEY_CLEAR  // 清控制台可见历史的逻辑事件
 };
+```
+
+接下来把这些容量用到会话对象。第一次送入 `mem` 时，只会使用 `input` 中的四个字节。提交后，`history[0]` 留下这条命令副本，`lines` 留下格式化后的查询结果。主机观察程序保存的启动地图仍归它自己，`c->boot` 只记录其地址供会话查询。
+
+**继续追加会话对象、查询接口和头文件保护的结束行。**
+
+<!-- append: include/airi/console.h -->
+```c
 /* Fixed storage owned by the kernel. No heap, process or filesystem dependency. */
 struct airi_console {  // 独立保存文本输入、历史与输出环
     const AiriBootInfo *boot;  // 借用启动信息，描述与内存地图须持续有效
@@ -74,7 +82,7 @@ void airi_map_line(const struct airi_console *c, unsigned index, char *out, size
 
 ## 文本已产生，还要等消费者取走
 
-mem会先生成表头、总量与说明，设备发送随后逐行读取。这里的emit接收console对象与格式，把结果直接写入它的lines；它位于console.c，只在这个文件内部使用。第04章base.c中同名的static emit则接收output记录与单个字符，两者各在自己的编译单元内。console的emit调用airi_vsnprintf后，字节层的emit才按容量写入当前一行。
+`mem` 会生成表头、总量与说明。保存其中一行时，`console.c` 的 `emit(c, "usable                %llu", ...)` 先用 `c->total_lines` 决定下一个槽位，再用第 04 章的 `airi_vsnprintf()` 将整数和空格写入这个槽位。等本次命令结束，主机观察程序再用 `airi_console_line(c, sequence)` 逐行取出。第 10 章也会沿这个接口取文字，只是目的地由主机终端换成虚拟串口。
 
 一次格式化结束，文字已经保存在会话数组里，不再借临时参数或局部数组地址。256个槽反复使用，累计逻辑号标明本次文字属于哪一行，后续消费者再取出并显示。
 
@@ -274,7 +282,11 @@ static void execute(struct airi_console *c) {  // 读取完整提交命令，更
 
 其他分支继续消费同一整理后的start。mem map逐项调用地图助手，devices遍历三项设备，log遍历八项启动说明，局部line每次被emit复制后就能复用。echo按五字节 `echo ` 前缀取后缀，mem等名称则要求完整相等。clear只清line_count，不回退total_lines；随后产生的新行仍有新的逻辑编号。所有分支都在本次会话调用内结束。
 
-**继续追加各命令分支并闭合execute：**
+### 将命令全名与内存查询对应起来
+
+这里的 `equal()` 先比较长度，再比较内容，所以 `mem map` 不会走前面的 `mem` 分支。我们的第一条命令完整匹配 `mem` 后，传给 `airi_memory_bytes()` 的是 `c->boot` 和 `AIRI_MEMORY_USABLE`。主机入口稍后会把一段 4 MiB 的可用 RAM 填进地图，所以这一轮输出中的 usable 为 4096 KiB。
+
+**继续追加帮助、系统身份和内存汇总分支。下一段从 `mem` 的结束大括号接着写。**
 
 <!-- append: kernel/console/console.c -->
 ```c
@@ -302,6 +314,16 @@ static void execute(struct airi_console *c) {  // 读取完整提交命令，更
         emit(c, "kernel / modules      %llu",  // 把本次查询字段按kernel / modules      %llu的格式保存到输出环
              (unsigned long long)(airi_memory_bytes(c->boot, AIRI_MEMORY_KERNEL) / 1024));  // 字节除1024转KiB，再按%llu约定提供unsigned long long
         emit(c, "%u firmware regions. No allocator accounting yet.", c->boot->region_count);  // 把本次查询字段按%u firmware regions. No allocator accounting yet.的格式保存到输出环
+```
+
+### 逐条格式化地图、设备或启动记录
+
+`mem map`、`devices` 和 `log` 每轮先把一项记录写进局部数组 `line`，再用 `emit(c, "%s", line)` 把文字存到输出环。等到下一次循环覆盖 `line`，已经保存的那一行仍可读取。例如主机例子的 `devices` 会先保存 COM1 的配置，再保存键盘配置和 `fb0     display   unavailable`。本章的输入只设置可用内存，显示字段保持为零，所以第三次调用会走显示不可用的分支。
+
+**继续追加三项列表命令。最后一段从 `log` 的结束大括号接着写。**
+
+<!-- append: kernel/console/console.c -->
+```c
     } else if (equal(start, "mem map")) {  // 完整匹配mem map时逐条输出实际物理范围
         emit(c, "ID  PHYSICAL START   PHYSICAL END     TYPE");  // 将ID  PHYSICAL START   PHYSICAL END     TYPE保存为一条命令说明或身份记录
         for (unsigned i = 0; i < c->boot->region_count; ++i) {  // 只遍历启动地图有效前缀，每项形成一行范围说明
@@ -319,6 +341,16 @@ static void execute(struct airi_console *c) {  // 读取完整提交命令，更
             airi_journal_line(c, i, line, sizeof(line));  // 把第i条启动事件格式化到临时行，再追加到输出环
             emit(c, "%s", line);  // 把本次查询字段按%s的格式保存到输出环
         }
+```
+
+### 处理清除、回显和未知命令
+
+`echo serial-mainline` 的前五个字节是 `echo `，后续文字从 `start + 5` 开始，作为一行输出。接下来的 `theme day` 在这个检查点没有匹配项，于是进入最后一个分支，把错误写进同一个输出环。两条命令都已经在此前记入历史并增加了提交计数，错误属于本次命令的结果。遇到 `clear` 时，`line_count = 0` 让旧行失效，累计序号 `total_lines` 保留，后续文字继续取新的行号。
+
+**追加其余分支和末尾空行，闭合 `execute()`。**
+
+<!-- append: kernel/console/console.c -->
+```c
     } else if (equal(start, "clear"))  // 完整匹配clear时清可见输出环而不重置累计逻辑号
         c->line_count = 0;  // 清除可见历史行数，累计逻辑行号仍保留
     else if (!airi_memcmp(start, "echo ", length < 5 ? length : 5) && length >= 5)  // 最多比较当前长度与5的较小值，再要求至少5字节，确认echo加空格前缀
@@ -475,9 +507,11 @@ int main(void) {  // 用真实命令调用观察查询、回显与未知命令
 
 <!-- run -->
 ```sh
+sh -eu <<'SH'  # 编译失败时结束本次观察，避免运行旧的 build/probe
 mkdir -p build  # 创建本学习目录的产物目录，已有目录可复用
 cc -std=c11 -O0 -g -Wall -Wextra -Werror -Iinclude labs/tutorial/console.c kernel/console/console.c kernel/lib/base.c kernel/boot/info.c  -o build/probe  # 按当前检查点源码链接主机观察程序，-I提供接口目录，-o指定输出文件
 ./build/probe  # 运行刚构建的本检查点观察程序，退出码和输出共同核对结果
+SH
 ```
 
 应看到 `airi> mem`、usable 4096、`No allocator accounting yet.`，随后还有 echo 的文字、theme day 的错误以及 `commands=6`。计数说明六次非空提交经过同一解释器，4096 仍来自传入的启动分类，不是实时分配器统计。

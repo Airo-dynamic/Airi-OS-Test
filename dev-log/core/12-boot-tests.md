@@ -1,10 +1,10 @@
 # K12 · 用完成标记核对真实启动与输入
 
-K11 的串口镜像已能持续处理命令。第 07、10 章的观察分别等待早期入口和输入标记，现在将等待器接到当前会话：本次启动完成以后才能送入命令，命令结果回来以后才能继续下一项。
+K11 的内核启动后，能从串口接收 `mem`，生成查询结果，并在处理完回车后发出一行 `[CONSOLE_UPDATE]`。现在把这套操作写成一个可以反复运行的检查。除了向 UART 直接写命令，还要用 QEMU 的虚拟键盘输入 `mem`，观察扫描码是否能经过第 10 章的解码器，走到同一个控制台。
 
-启动与输入各有发布位置和等待条件。启动检查等待内核完成初始化后写出的 READY；输入检查先记旧输出尾部，送一条请求，再等新计数的 CONSOLE_UPDATE 和该项内容。例如 mem 到来以前先记住命令计数，回车处理以后再核对它恰好增加一次及本条查询的文字。UART 和虚拟键盘分别运行，让同一命令模型接到两种真实设备输入。
+启动与输入各有一个需要等待的时点。首先等本次内核初始化后发出 `[AIRI_P1_READY]`。接着以键盘观察为例，先发 `help` 并收到第一次完成记录，再发 `mem`。后一条必须在这次发送之后输出内存统计，并将 `commands` 从 1 推进到 2。主机发送一次按键只表示 QEMU 已接收控制请求，等到内核自己打印这两项，才知道回车已进控制台并处理完。
 
-normal 之外另构建 no-framebuffer、missing-memory、edit-experiment。它们分别验证无图形仍可交互、缺必需地图按原因拒绝、修改文字进入了本次产物；镜像、日志和汇总按配置隔离。
+同一套启动脚本也用来核对其他三份镜像。失去显示后，命令仍应走 UART；缺少必需地图时，内核应给出错误并停机；改变启动文字以后，下次开机应能看到新文字。各镜像使用各自的变量副本、日志和结果文件。
 
 <a id="qmp-channel"></a>
 
@@ -50,7 +50,7 @@ def command(profile, work, gui=False, debug=False, debug_port=1234):  # 返回 Q
 
 <a id="qmp-messages"></a>
 
-要检查键盘转换，主机不能直接替内核调用解码函数，而要请求 QEMU 产生按键。QMP 的 send-key 控制虚拟键盘，cont 使暂停 CPU 继续，内核随后只看到设备事件，不认识 QMP 的 JSON 对象。UART socket 则直接传 mem 等字节，两者的接收者与格式不同。
+键盘检查由主机调用 QEMU 的机器控制协议 QMP。例如主机要按回车时，向 QEMU 的控制连接发送 `send-key`，请求参数为键名 `ret`。QEMU 接受请求后将它落实为虚拟键盘事件，内核从 i8042 读到扫描码，再走第 10 章的转换。UART 检查直接把带回车或换行的命令字节写到串口连接，不经过这条键盘控制路径。
 
 两条连接都可用主机 UNIX socket 的路径定位。AF_UNIX 选本机地址、SOCK_STREAM 选有序字节流；connect 建立连接，字节流没有自带消息边界。QMP 以换行分 JSON：dumps 形成文字，追加换行、encode 送字节，readline 收一行，loads 还原对象。
 
@@ -93,9 +93,7 @@ def qmp_screenshot(sockpath, output):  # 把本轮截图目标路径交给QEMU�
 
 每次先删旧 serial.log/result.json，再启动自己的 QEMU，避免旧 READY 或旧成功 JSON 留下误证。UNIX 端点放短临时目录，规避 macOS 路径长度限制；等待采用单调时钟，不受墙上时间校准影响。
 
-normal、no-framebuffer、edit-experiment 都需完整换行的 READY 且无 PANIC，当前串口均为 graphics=0；修改版还需新文字。missing-memory 则相反，必须有具体缺地图 PANIC 且无 READY，拒绝启动才是预期结果。desktop- 只选择显示实现，去掉前缀仍按相同故障含义判断。
-
-expected 据配置确定，逐行等到完整记录后才保存 result.json。半行继续等，超时或提前退出都失败，已收到的串口与 QEMU 诊断保留，不能写成功汇总。
+不同配置等待的第一条记录不完全相同。例如 `check("missing-memory")` 选中 `build/missing-memory/airios.iso`，并把 `expected` 设为 `[AIRI_PANIC] required Limine memory map is missing`。这正是第 08 章缺地图分支发出的错误。如果这次反而发出了 `[AIRI_P1_READY]`，就说明没有按预期拒绝缺少地图的输入。其余配置先等 `[AIRI_P1_READY]`，再核对本次配置各自的条件。
 
 **追加到 `scripts/boot.py` 末尾：**
 
@@ -120,7 +118,7 @@ def check(profile='normal',timeout=35):  # 每次启动最多35秒，成功条�
 
 以本章 normal 调用为例，work 已定位 artifacts/boot-normal，旧结果和串口文件已删除，cmd 选择 build/normal/airios.iso；expected 为 READY。下面才启动这一实例。每次读取先取得完整行，遇到 expected 后再核对该配置的其他条件，最后形成结果；未满足条件时不能写入成功汇总。
 
-**继续追加启动等待与 finally，闭合 check：**
+**继续追加启动等待。回收进程的 `finally` 在后面接上。**
 
 <!-- append: scripts/boot.py -->
 ```python
@@ -150,6 +148,16 @@ def check(profile='normal',timeout=35):  # 每次启动最多35秒，成功条�
                     raise RuntimeError(f'QEMU exited before marker; see {work}')  # 提前退出时报告证据目录。
                 time.sleep(0.1)  # 给虚拟CPU和日志写入100毫秒处理时间，再检查。
             raise RuntimeError(f'Boot timeout after {timeout}s; see {work}')  # 耗尽截止时间后明确失败，并保留该配置的日志。
+```
+
+### 交出本次结果，再回收这次虚拟机
+
+正常配置通过检查后，`result.json` 记录本次镜像的配置、等待标记和耗时。提前退出或超时会带着当前目录抛出异常，留在 `artifacts/boot-配置名/` 中的串口与主机诊断仍能查看。无论前面从 `return` 返回还是抛出异常，`finally` 都先结束并收回当前 `Popen()` 得到的进程，再删除这次 QMP 的临时路径。
+
+**追加 `finally`，闭合 `check()`。**
+
+<!-- append: scripts/boot.py -->
+```python
         finally:  # 成功返回与异常离开都进入收尾。
             process.terminate()  # 先请求主机 QEMU 进程结束。
             try:  # terminate只是结束请求，随后仍需收回子进程。
@@ -160,8 +168,6 @@ def check(profile='normal',timeout=35):  # 每次启动最多35秒，成功条�
             sockpath.unlink(missing_ok=True)  # 删除本轮控制端点，端点已消失时允许继续。
             endpoints.cleanup()  # 回收临时目录，不删除保留在 artifacts 的证据。
 ```
-
-finally 请求终止本次 Popen 进程，随后 wait；五秒未退出再 kill/wait。它回收的是自己启动的实例，不按全机进程名字结束其他 QEMU。成功与失败都走清理，保存的日志则留在 artifacts。
 
 <a id="console-observation"></a>
 
@@ -314,7 +320,9 @@ UART 分支直接送字节，依次检查 echo、devices、未知命令；第一
 
 run 已把一条 PS/2 命令闭合为取旧尾、发键、等新计数、核对文字。UART 不经 key，直接把 echo 字节交给 wire；但同样先记 offset，再等 commands=1 的新记录和回显，之后才能发送第二条。
 
-**继续追加两种设备的实际输入序列：**
+### 直接用 UART 提交三条命令
+
+**追加串口分支，下一片段从 `else` 接入虚拟键盘。**
 
 <!-- append: scripts/console_test.py -->
 ```python
@@ -333,6 +341,16 @@ run 已把一条 PS/2 命令闭合为取旧尾、发键、等新计数、核对�
                 wait(update(0,3),offset)      # 等待第三次真实提交。
                 assert 'unknown command' in output()[offset:]  # 不把无消费者的主题设置伪装成功。
                 cases=['UART receive / command dispatch','serial-only device report']  # 结果只记录此路径实际运行的两项观察。
+```
+
+### 用虚拟键盘提交命令，再翻内存地图
+
+键盘观察从另一台新启动的虚拟机开始。用 `run("help", ...)` 确认第一次回车，接着用 `run("mem", ...)` 确认第二次，再完成未知命令和回显。此时 `commands` 为 4。之后按 F2，内核发出的新记录应为 `view=1 commands=4 page=0`。按 PgDn 后只改变 `page`，得到 `view=1 commands=4 page=1`；按 PgUp 应回到 0。这几次功能键都没有提交新命令，等待时仍使用相同的计数。
+
+**追加键盘分支的开头，完成命令和翻页观察。**
+
+<!-- append: scripts/console_test.py -->
+```python
             else:  # 按当前profile的另一条完整验证路径处理。
                 capture(work/'terminal.ppm')  # READY已到达后保存初始终端画面。
                 run('help','mem map    Complete physical address inventory')  # 验证帮助输出包含完整物理地图命令说明。
@@ -352,6 +370,16 @@ run 已把一条 PS/2 命令闭合为取旧尾、发键、等新计数、核对�
                         offset=len(output())  # 此次向前翻页排除刚才page=1记录。
                         key('pgup')  # 请求返回首个内存页。
                         wait(update(1,commands,0),offset)  # 等page=0新完成。
+```
+
+### 将历史中的命令和修改中的草稿分别送去提交
+
+功能键序列末尾用 F1 回到终端视图。接着提交 `mem map`，用 Ctrl-L 清除可见行，再按向上键和回车。清屏没有改动命令历史，所以输入会恢复为 `mem map`，回车新增一次提交。下一次先输入误写的 `syx`，退格删掉末尾的 `x`，补上 `s` 后，仍沿同一个控制台执行 `sys`。最后以 `echo A9!` 检查 Shift 和普通字符的组合，这次要同时看到新增计数和 `A9!`。
+
+**继续追加键盘分支余下的观察。这里的截图和主题调用仅在相应图形配置执行。**
+
+<!-- append: scripts/console_test.py -->
+```python
                 if graphics:  # 日夜命令属于图形扩展。
                     for mode in ('day', 'night'):  # 两个真实命令都走 PS/2 输入路径。
                         run('theme ' + mode, 'Appearance: ' + mode.title())  # 等待命令完成标记，不以进程仍在运行代替成功。

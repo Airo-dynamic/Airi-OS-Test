@@ -1,6 +1,8 @@
 # 10 · 把串口和键盘字节接入内核命令模型
 
-命令模型已经能积累 mem 并生成结果，现在替换的是输入来源和输出消费者。内核不再打印后停机，而是持续轮询设备，将非零逻辑键交给 console_key，再把本次新增的文本写回 UART。
+第 09 章由主机程序把 `mem` 的三个字符和换行依次交给 `airi_console_key()`。现在用 QEMU 启动内核，让命令从主机进程进入虚拟串口，内核读到换行后就把查询结果送回主机。控制台仍用上一章的同一份代码保存输入、历史和结果。
+
+从主机到终端输出要经过两个方向。主机 Python 把 `mem\n` 写给 QEMU，QEMU 把它放到 guest 的 UART 接收端。内核轮询函数 `airi_input_poll()` 取到一个字节就交给控制台。等回车或换行提交了命令，内核再调用 `airi_serial_write()`，让 UART 的发送端把新行写回主机文件。虚拟键盘也能提供输入，进入控制台之前，先由键盘解码器把扫描码变成同样的逻辑键。
 
 <a id="scan-code"></a>
 
@@ -32,7 +34,7 @@ int airi_keyboard_decode(uint8_t code);  // 主机观察和设备路径共用同
 
 左右 Shift/Ctrl 各用一位，释放左侧只清左位，右侧仍可保持。`~mask` 经整数提升，转回 uint8_t 后才清对应位。转换器本身只处理数值，可在主机运行；真实 inb 稍后放进 AIRI_HOST_TEST 排除的部分。
 
-**新建 `kernel/arch/x86_64/input.c`：**
+**新建 `kernel/arch/x86_64/input.c`。先保存扩展前缀和左右修饰键的状态，后两段再将按下事件转成逻辑键。**
 
 <a id="code-kernel-arch-x86-64-input-c-1"></a>
 
@@ -70,6 +72,16 @@ int airi_keyboard_decode(uint8_t code) {  // 保留修饰键状态并把一个�
     }
     if (release)  // 普通键释放不生成字符；Shift与Ctrl的状态已在前面分支更新。
         return 0;  // 本次字节只改变按键状态或无有效输入，不产出逻辑键
+```
+
+### 方向键怎样由前缀和下一字节共同确定
+
+假设按一次向上方向键。第一次调用收到 `0xe0`，将静态变量 `extended` 设为真，马上返回 0。第二次收到 `0x48`，函数开头用局部变量 `ext` 接住这个真值，清空静态变量，再走下面的扩展键分支。这才返回 `AIRI_KEY_UP`，供上一章的历史分支恢复旧命令。紧接着若收到普通的 `a`，它就不再带着前一键的 `0xe0` 前缀。
+
+**在解码函数内继续追加扩展键和功能键分派。**
+
+<!-- append: kernel/arch/x86_64/input.c -->
+```c
     if (ext) {  // 有E0前缀时按扩展键编号分派
         switch (code) {  // 按已清释放位的扩展扫描码选择逻辑功能键
         case 0x48:  // 扫描码0x48进入其扩展逻辑键分支
@@ -90,9 +102,9 @@ int airi_keyboard_decode(uint8_t code) {  // 保留修饰键状态并把一个�
         return AIRI_KEY_F1 + (code - 0x3b);  // 按相对扫描码偏移转换成连续逻辑功能键编号
 ```
 
-收到E0时只置extended并返回0。下一次若是0x48，局部ext接住此前的true，静态extended立即清掉，本次才返回Up；后面的普通扫描字节不再继承这个前缀。
+### 普通字母怎样使用保留的 Shift 状态
 
-修饰键的状态持续到对应释放。按代码推演，左Shift的0x2a使shift=1，右Shift的0x36再使shift=3；左侧释放0xaa只清位0，shift仍为2，此时a按下的0x1e仍应产生A。普通a释放0x9e只返回0，不改变Shift；右侧0xb6释放后shift才归零。每次输入只是一字节，保留的左右状态才把这些调用连起来。
+按代码推演，左 Shift 的 `0x2a` 使 `shift = 1`，右 Shift 的 `0x36` 再使 `shift = 3`。释放左 Shift 时，`0xaa` 只清位 0，`shift` 仍为 2。此时接到 `a` 的按下码 `0x1e`，下面从 `plain[0x1e]` 读出 `'a'`，发现 `shift` 非零，便交出 `'A'`。之后释放普通字母只结束这一次解码，直到右 Shift 的释放码 `0xb6` 到来，`shift` 才归零。
 
 去掉前缀和释放含义以后，plain 才按扫描位置取普通字符。`[0x1e]='a'` 是指定下标初始化，未列槽为零；Shift 字母按 ASCII 差转换，数字/标点按 from、to 的相同下标配对，Ctrl-L 产生清屏事件。扩展键与 F1..F4 则直接返回功能编号。
 
@@ -273,7 +285,7 @@ _Noreturn void airi_kernel_main(const AiriBootInfo *info) {  // 校验启动信�
 
 主循环现在引用 console 与 input 的实现，将它们加入 SOURCES，链接才闭合。构建目标、固定架构和介质打包流程仍沿用已有规则；新增设备循环没有把主机观察代码编进 guest。
 
-**完整替换 `Makefile`：**
+**完整替换 `Makefile`。先写工具、源码列表和预处理选项。新增的两份 C 源码分别生成 `build/normal/kernel/console/console.o` 和 `build/normal/kernel/arch/x86_64/input.o`。**
 
 <a id="code-makefile-1"></a>
 
@@ -319,6 +331,14 @@ CPPFLAGS += -DAIRI_PANEL_TITLE='"LOCAL / MAINTENANCE CONSOLE"' \
 # 结束本次PROFILE条件分支
 endif
 
+```
+
+接着写生成对象、链接内核和制盘的规则。两份新对象进入 `$(OBJECTS)` 后，链接时就能找到 `airi_console_key()` 与 `airi_input_poll()` 的定义。主机端第 09 章使用的 `labs/tutorial/console.c` 没有进入这份源码列表。
+
+**追加构建规则，继续保留配方开头的 Tab。**
+
+<!-- append: Makefile -->
+```makefile
 # 这些名字是操作目标，即使存在同名文件也不判已完成
 .PHONY: all kernel image host-test clean
 # all为默认动作，依赖image，自身没有recipe。
@@ -410,11 +430,11 @@ with serial.open('wb') as output, (work / 'qemu.log').open('wb') as errors:  # w
         deadline = time.monotonic() + 90    # 本次启动和六次交互共同最多90秒
 ```
 
-循环先读日志，只从有换行的完整行判断READY。ready为真且waiting为假时，二元组解包给request/expected，offset记下发送前text的字符长度，再写本项字节并flush，waiting变真；下一轮不会重复发送。第一项等待的不是管道已经接收四个字节，而是guest完成这次mem。
+### 第一条命令什么时候可以发送
 
-后续只比较text[offset:]的新尾部。第0项必须取得完整 `commands=1` 更新行和对应说明，才把index加一、waiting清零，允许发echo；其余各项同样推进。列表推导筛完整行，removeprefix只去确定的无换行提示符airi>，再比较整个标记，不任意剥空白。六条全收齐才break，提前退出或截止无结果都失败。
+循环先读新日志。遇到以 `[AIRI_LESSON_READY]` 开头且已经换行的记录，才将 `ready` 设为真。此时 `waiting` 为假，`index` 为 0，从 `requests[0]` 取出 `b'mem\n'` 与对应的预期文字。脚本在写入前先用 `offset = len(text)` 记录当前日志读到了哪里，再写入四个字节，调用 `flush()` 让它们进入主机管道。下一次循环发现 `waiting` 为真，就继续读日志，不再发送同一条命令。
 
-**继续追加逐项发送与结果等待：**
+**继续追加启动确认与发送，下一段接在这一个 `while` 中。**
 
 <!-- append: scripts/first_input.py -->
 ```python
@@ -429,6 +449,16 @@ with serial.open('wb') as output, (work / 'qemu.log').open('wb') as errors:  # w
                 process.stdin.write(request)  # 本条命令末尾换行提交，下一条等待它的完成记录
                 process.stdin.flush()  # 把父进程缓冲交给主机管道，再由QEMU递交给UART
                 waiting = True  # 已有一条请求等待，后续轮询不能重复发送
+```
+
+### 收到当前命令的结果，才发送下一条
+
+第一轮发送后，脚本用 `text[offset:]` 取得发送前没有读到的内容。本次期望完整行 `[CONSOLE_UPDATE] view=0 commands=1 page=0`。由于内核可能先写了无换行的 `airi> `，比较前只去掉这个确切前缀。完成行出现后，再检查新内容中是否含有 `No allocator accounting yet.`。两项都符合，`index` 才前进到 1，`waiting` 清零，下一轮可以发送 `echo serial-mainline`。
+
+**继续追加响应核对、提前退出和超时分支。**
+
+<!-- append: scripts/first_input.py -->
+```python
             tail = text[offset:]  # 切片从本次发送前记录的字符偏移取得新结果
             records = [line for line in tail.splitlines(keepends=True) if line.endswith('\n')]  # 新尾部同样只使用完整串口记录
             marker = f'[CONSOLE_UPDATE] view=0 commands={index + 1} page=0\n'  # 第index条请求是第index+1次提交，f字符串代入累计计数
@@ -468,10 +498,11 @@ with serial.open('wb') as output, (work / 'qemu.log').open('wb') as errors:  # w
 
 先构建本轮镜像，再分别启动启动观察与输入观察。它们各自创建 QEMU、各从命令计数 0 开始，不能把第一次机器的 READY 与第二次机器的回复拼成一次成功。
 
-**在学习目录根目录运行：**
+**在学习目录根目录运行。编译成功以后才执行两个 QEMU 观察程序。**
 
 <!-- run -->
 ```sh
+sh -eu <<'SH'  # 构建失败时结束本次观察，避免启动旧的 ISO
 # 通过声明的PYTHONPATH从本学习目录导入构建模块，再执行下方Python命令
 PYTHONPATH=scripts python3 - <<'PY'  # 仅此进程从 scripts 查找模块，单引号阻止 Shell 展开随后 Python 文本
 import subprocess  # 导入子进程接口，用于执行本次构建
@@ -480,8 +511,11 @@ subprocess.run(make_command(target='all'), check=True)  # 构造all目标并执�
 PY
 python3 scripts/first_boot.py  # 启动独立QEMU并等完整启动成功标记
 python3 scripts/first_input.py  # 启动另一份QEMU，通过真实UART提交六条命令并等最终完成记录
+SH
 ```
 
-启动标记应变为 `serial command loop active`。first_input 经真实 UART 顺次提交 mem、echo serial-mainline、theme day、devices、help、sys，每项都带换行。第三项应报告未知命令，其余取得相应查询或回显；核对该项计数和内容以后才继续，六项全部符合才成功。
+启动标记应变为 `serial command loop active`。观察程序依次打印六项结果，第三项的 `unknown command` 是预期结果。如果想区分第二项的命令记录与回显，打开 `build/first-input/serial.log`。先是 `airi> echo serial-mainline`，接着应有一行独立的 `serial-mainline`，它由第 09 章的 `echo` 分支追加到输出环，然后经虚拟串口写回。
+
+如果启动标记出现、输入观察却超时，先在同一个日志找最后一行 `[CONSOLE_UPDATE]`，通过其中的 `commands` 数值判断哪一次提交已经处理完。若连启动标记都没有，回到同目录的 `qemu.log` 和开头的固件输出，检查这次 QEMU 是否成功打开了光盘与固件。
 
 设备字节、持续会话、命令结果和设备发送至此连通。下一步固定串口构建与自动观察入口，让后续异常、内存和 I/O 实现都能复用它。字体、像素和窗口由独立图形路线接入。

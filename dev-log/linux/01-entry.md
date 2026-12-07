@@ -1,10 +1,10 @@
 # L01 · 对照 Linux 的函数调用、系统调用与内核入口
 
-AiriOS 已在内核里直接写 UART。普通 Linux 程序也能输出文字，却没有同样的设备权限；它把写请求交给 Linux，输出对象由内核管理。这里保持同一项“输出一行”的目标，分别观察普通 main、无运行时的原始系统调用，再回到自己的内核栈。
+K13 的 `./airios run` 已经能在当前终端显示内核发来的文字。内核通过 `outb` 把字节送进 UART。在 Linux 上写一个普通 C 程序，同样可以在终端输出一行，或者用 `>` 把输出写进文件。这一章从 Linux 终端的这项操作入手，观察一个用户程序怎样把字节交给已有内核。
 
-源码从 K13 继续。ordinary/raw 在个人 x86-64 Linux 主机 `airi@ssh.airi-dynamic.top` 的 `~/AiriOS-labs/p1` 执行，AiriOS 仍在本机 QEMU 中运行。远端要有 cc、GNU Binutils 的 readelf/objdump/nm、GDB 与 Python 3；本机保留构建环境、Python 3.12+、SSH/scp。Apple Silicon 的 macOS 不能直接运行这些 Linux ELF。
+先写两个在 x86-64 Linux 上运行的小程序。`ordinary` 从 `main()` 调用 C 库打印参数；`raw` 从自己的 `_start` 执行一次 `write` 系统调用，将 47 字节写进标准输出。然后还会用 GDB 停在 AiriOS 的 `_start`、`airi_limine_start()` 和 `airi_kernel_main()`，看之前写过的栈与启动结构如何进入自己的 C 代码。
 
-SSH 采用现有密钥和配置，BatchMode=yes 不等待密码。连接、远端架构或工具不符都会失败；即使登录成功，也还没有证明程序或调试实验完成。运行命令和证据分别留在后面对应路径。
+接着在 K13 的学习目录写下面的源码。Linux 实验需要 `cc`、GNU Binutils 中的 `readelf`、`objdump`、`nm`，以及 GDB 和 Python 3。当前终端本身就在 x86-64 Linux 时，可以直接运行本章的 `run.sh`。从 macOS 学习目录发起时，使用个人 Linux 主机，在 `~/AiriOS-labs/p1` 构建这两个程序。此时 SSH 用现有密钥，`BatchMode=yes` 使连接失败时直接返回。AiriOS 则始终在学习目录所在机器的 QEMU 中启动。
 
 <a id="runtime-main"></a>
 
@@ -39,15 +39,15 @@ puts 再写一行固定说明，但这两次库调用实际形成几次内核请
 
 <a id="syscall-boundary"></a>
 
-普通函数调用仍在用户程序权限内执行。syscall 则转入 Linux 预设入口，内核按调用号与寄存器参数选择服务，再返回结果。本次服务要求“向 fd=1 写出这 47 字节”，不要求程序知道输出最后是终端、文件还是管道。
+稍后运行 `./raw > artifacts/raw-output.txt` 时，shell 会先把这次进程的标准输出接到文件。文件描述符是内核用来在当前进程中查找打开对象的整数编号，标准输出用编号 1。程序运行时只需把 1 交给 `write`，内核就能找到 shell 为本次运行安排的目标。若去掉重定向，通常同一个编号又指向终端。
 
-fd 是当前进程的一项整数句柄，1 通常是标准输出。它既不是 0x3f8 设备端口，也不是消息地址；RSI 另外给出用户地址，RDX 另外给长度，内核按这些参数读取并写到句柄对应对象。原始指令返回成功字节数或负错误编号，libc 包装还会转换错误，见 [系统调用概述](https://man7.org/linux/man-pages/man2/intro.2.html)。
+普通函数调用仍在用户程序权限内执行。`syscall` 则从用户态转入 Linux 的调用入口，内核按调用号与寄存器中的实参选择服务。`write` 收到编号 1 以外，还要从 RSI 取得消息在用户内存中的起点，从 RDX 取得字节数。内核处理后，将实际写入长度或负错误编号放回 RAX。有关原始调用的返回规则见 [系统调用概述](https://man7.org/linux/man-pages/man2/intro.2.html)。
 
 本例 `_start` 不调用 main，RSP 仍指初始 argc/argv 栈，C 参数寄存器尚未自动准备。它自己把 write 号 1 放 RAX、fd=1 放 RDI、消息地址放 RSI、47 放 RDX，再执行 syscall；返回结果在 RAX，RCX/R11 被机制改写。普通 SysV C 第四参数用 RCX，Linux syscall 用 R10，这次只用前三项，见 [syscall 寄存器约定](https://man7.org/linux/man-pages/man2/syscall.2.html)。
 
 .ascii 保存消息字节，不追加 NUL，write 依靠明确长度。返回后仅完整 47 字节算成功，短写或负错误都选择退出状态 1，尚无通用重试循环。最后调用号 60 退出当前线程；本例单线程，因此进程结束。它与 libc 结束整个线程组的包装范围不同，见 [退出调用](https://man7.org/linux/man-pages/man2/_exit.2.html)。AiriOS 的 outb 则直接触达设备，不经过 Linux 服务入口。
 
-**新建 `labs/linux/p1/raw_start.S`：**
+**新建 `labs/linux/p1/raw_start.S`，先保存要写出的文字并建立 `write` 参数。**
 
 <a id="code-labs-linux-p1-raw-start-s-1"></a>
 
@@ -70,6 +70,16 @@ _start:  /* ELF入口从此开始；RSP仍指向Linux准备的argc和指针数�
 airi_before_write:  /* GDB在这里停下，寄存器已经准备好而请求尚未进入内核。 */
     syscall  /* 转入Linux服务入口；rax变为返回值，rcx/r11被机制改写。 */
 airi_after_write:  /* 返回后下一指令地址，用于核对GDB单步确实跨过syscall。 */
+```
+
+### 根据返回的字节数选择退出状态
+
+`airi_after_write` 正好标记 `syscall` 返回后的下一条指令。若 RAX 为 47，`cmp` 得到相等结果，`jne failed` 不跳转，随后将 EDI 清零并进入 `exit_now`。如果标准输出已经被关闭，Linux 的 `write` 返回负错误号，于是跳到 `failed`，将 EDI 设成 1。最后两条指令将系统调用号换成 60，交给 Linux 结束这次进程。
+
+**继续追加返回值判断与退出路径，完成汇编文件。**
+
+<!-- append: labs/linux/p1/raw_start.S -->
+```asm
     cmp $message_length, %rax  /* 比较实际成功字节数与要求长度，短写或负错误都不相等。 */
     jne failed  /* 不相等跳到失败退出，此小演示拒绝短写而不实现重试循环。 */
     xor %edi, %edi  /* 同一寄存器异或得到零，第一退出参数为成功状态0。 */
@@ -123,7 +133,7 @@ GDB 的停点将把“参数已准备”和“内核已返回”分别显示出�
 
 `si` 执行一条机器指令。在 Linux 用户进程里单步 `syscall`，这里观察的是内核处理完请求后返回用户态的位置，不会进入 Linux 内核源码逐条停下。返回时 RAX 应为 47，RIP 应指向 `airi_after_write`。脚本关闭 `displaced-stepping`，让 GDB 越过断点时不改为在别处执行该指令的副本；这项设置的含义见 [GDB 单步设置](https://sourceware.org/gdb/current/onlinedocs/gdb.html/Maintenance-Commands.html)。Shell 单引号保护 `$rsp/$rsi` 等 GDB 表达式，`2>&1` 把标准错误也写进同一记录。
 
-**追加到 `labs/linux/p1/run.sh` 末尾：**
+**先追加普通程序的 GDB 观察。**
 
 <a id="code-labs-linux-p1-run-sh-2"></a>
 
@@ -136,6 +146,16 @@ gdb -q -nx -batch ./ordinary \
     -ex 'start one two' -ex 'info registers rip rsp rdi rsi' \
     -ex 'print argc' -ex 'backtrace' -ex 'continue' \
     > artifacts/ordinary-gdb.txt 2>&1
+```
+
+### 从初始栈跟到 `syscall` 后的第一条指令
+
+下一次 GDB 启动的是 `raw`。第一次停在 `_start`，其中 `x/4gx $rsp` 显示参数数量和三个指针。再继续到 `airi_before_write`，RAX、RDI、RDX 都已准备好，此时检查的就是调用号 1、文件描述符 1 和字节数 47。执行一次 `si` 后，GDB 回到用户态的 `airi_after_write`，此时 RAX 的 47 已经是 Linux 返回的结果。
+
+**再追加原始入口的 GDB 观察。保留下面每一行续行符，使全部 `-ex` 参数传给同一次 GDB。**
+
+<!-- append: labs/linux/p1/run.sh -->
+```sh
 # 以下完整续行命令按-ex逐项送GDB；$寄存器文本置单引号，不由Shell展开；标准错误并入记录。
 # 普通程序start停main；raw的starti停机器入口，先看初始栈，再停write前并si跨越syscall。
 gdb -q -nx -batch ./raw \
@@ -303,7 +323,7 @@ GDB 连接后从三个停点观察不同结果。hbreak 按准确符号指令地
 
 -S 在 CPU 复位时暂停，连接后继续固件直到断点，见 [QEMU GDB](https://www.qemu.org/docs/master/system/gdb.html)。detach 只断调试连接，最后 finally 仍须结束、等待并回收 QEMU；会话超时也保存已收到记录再清理。
 
-**追加到 `scripts/kernel_debug.py` 末尾：**
+**追加本机调试端口、CPU 暂停与监听等待。下一段仍在同一个 `try` 内。**
 
 <a id="code-scripts-kernel-debug-py-2"></a>
 
@@ -328,6 +348,16 @@ with (work/'qemu.log').open('w') as log:  # QEMU主机输出写文件，离开wi
                 if time.monotonic()>deadline:  # 重试已超过五秒总准备时间
                     raise RuntimeError('GDB listener timeout')  # 明确报告超时，不把等待中的 QEMU 算作成功
                 time.sleep(0.1)  # 给虚拟CPU和日志写入100毫秒处理时间，再检查。
+```
+
+### 在三个停点分别读取原栈、新栈和启动结构
+
+待 QEMU 的回环端口开始监听，脚本才准备 GDB 命令。GDB 加载的是刚才复制的 ELF，用它把 `hbreak *_start` 转为实际指令地址。第一处停点可以看入口还未执行的指令和现用栈顶。继续到 `airi_limine_start()`，第 06 章写的汇编已经替换 RSP 并用 `call` 压入返回地址，所以现在读到的 RSP 应在那块预留区内。再继续到 `airi_kernel_main()`，第 08 章的适配入口已执行到传参处，RDI 就是这次填好的 `AiriBootInfo` 地址。GDB 读取的版本、区数和起点来自此时的 guest 内存。
+
+**继续追加批处理命令和远端 GDB 调用。**
+
+<!-- append: scripts/kernel_debug.py -->
+```python
         expressions=[  # GDB命令列表按入口、换栈、C参数三段依次观察。
             'set pagination off', 'set confirm off',  # 批处理不分页且不等待交互确认。
             f'set substitute-path {ROOT} {remote_home}/{source_dir}',  # 把ELF内本机源路径映射到远端副本路径。
@@ -360,6 +390,14 @@ with (work/'qemu.log').open('w') as log:  # QEMU主机输出写文件，离开wi
         (work/'result.json').write_text(json.dumps({'passed':True,'host':args.host,  # 将本轮真实调试主机和成功状态保存。
             'local_qemu':True,'owned_stack_verified':True,'boot_info_verified':True},indent=2)+'\n')  # 明确guest在本地，核对的是栈与启动参数，而非其他OS功能。
         print('PASS kernel GDB: x86-64 entry, owned stack, boot info v1 inspected')  # 三个入口和合同全部核对后才报告通过。
+```
+
+会话结束后先保存 GDB 的文字，再按退出状态和两条检查记录判断是否完成。即使 GDB 因断点或转发问题失败，也要结束本地虚拟机。这里回收的是前一段 `Popen()` 返回的那个 QEMU 进程。
+
+**最后追加清理，完成调试脚本。**
+
+<!-- append: scripts/kernel_debug.py -->
+```python
     finally:  # 成功返回与异常离开都进入收尾。
         process.terminate()  # 先请求主机 QEMU 进程结束。
         try:  # terminate 发出请求后仍须等待进程真正退出
@@ -369,21 +407,31 @@ with (work/'qemu.log').open('w') as log:  # QEMU主机输出写文件，离开wi
             process.wait()  # 回收已经结束的进程，避免留下子进程资源
 ```
 
-源码、符号和观察器现在已经各有位置，再执行下面两条命令。第一条把 ordinary/raw 的源码交给 Linux，由 Linux 构建并运行；第二条把同次内核 ELF 与源码交给远端 GDB，CPU 仍在本机 QEMU。两者都使用个人 SSH 通路，连接成功以后要核对的对象却不同。
+## 运行两项观察，分别查看 Linux 进程和虚拟 CPU
+
+如果当前机器本身就是 x86-64 Linux，在学习目录运行下面的命令。`run.sh` 自己切到 `labs/linux/p1/`，因此输出会写到该目录的 `artifacts/`。
+
+```sh
+sh labs/linux/p1/run.sh
+```
+
+如果在 macOS 上，从学习目录运行 `./airios linux-lab` 将三份输入传到个人 Linux 主机。远端完成 `run.sh` 后，本机会尝试把结果取回 `artifacts/linux-p1/artifacts/`。
+
+观察 AiriOS 自有栈的入口是 `./airios kernel-debug`。它会先构建本机镜像，再把符号和源码交给 Linux 上的 GDB，最后从远端 GDB 经 SSH 转发连接到本机的 QEMU。
 
 | 操作 | 真正执行被观察代码的位置 | 本次要取得的结果 |
 | --- | --- | --- |
-| linux-lab | 个人 x86-64 Linux 进程 | ordinary 参数与 raw syscall 的寄存器、输出、退出 |
+| `run.sh` 或 `linux-lab` | x86-64 Linux 进程 | ordinary 参数与 raw syscall 的寄存器、输出、退出 |
 | kernel-debug | 本机 QEMU 中的 guest CPU | 自有栈、RDI 启动参数及对应符号停点 |
 
-下面分别写入上述独立目录；不能拿前一个实验的输出补成后一个实验的停点。
+Linux 路径成功时，`ordinary-output.txt` 应有 `main(argc=3)`，`raw-output.txt` 则正好是含换行的 47 字节。下面是在本机 x86-64 Linux 的 `raw-gdb.txt` 实际得到的两行。换一次构建后地址可能不同，仍要看单步返回的 `next` 是否与 `expected` 相同。
 
-```sh
-./airios linux-lab  # 向个人主机传输并实际运行两份程序，保存输出与GDB记录。
-./airios kernel-debug  # 远端GDB连接本地QEMU，观察自有栈及C启动参数。
+```text
+AIRI_RAW_BEFORE number=1 fd=1 length=47
+AIRI_RAW_AFTER result=47 next=0x401018 expected=0x401018
 ```
 
-Linux 路径成功时，ordinary-output.txt 应有 main(argc=3)，raw-output.txt 应恰好为带换行的 47 字节。raw-gdb.txt 还要显示写前 number=1、fd=1、length=47，写后 result=47，且 next 与 expected 地址相同；具体地址随构建变化，比较的是本次关系。
+如果直接执行 `./raw` 就返回 1，先看当前进程的标准输出是否已打开、目标是否可写。可以从 `labs/linux/p1/` 执行 `./raw 1>&-` 临时关闭这一次的描述符 1，随后用 `echo "$?"` 查看失败状态 1。正常执行时再去掉这个重定向，文件描述符 1 就继承自终端。
 
 内核路径另在 `artifacts/kernel-debug/gdb.txt` 保存停点。AIRI_STACK_OK=1 只说明 RSP 在自有栈，AIRI_KERNEL_ABI_OK=1 只说明 RDI 指向预期 magic；其他字段虽打印，没有逐项断言，也没有跟完主函数内部验证。
 
@@ -393,7 +441,7 @@ Linux 路径成功时，ordinary-output.txt 应有 main(argc=3)，raw-output.txt
 
 这些目录会复用，旧 result.json 或本次尚未覆盖的文件可能仍在。以刚执行命令的状态、实际输出和文件时间对应判断，不凭成功 JSON 的存在。修复访问或工具后仍重跑同一命令，连接失败不提供寄存器或断点证据。
 
-2026-10-15 的既有运行中，两条命令均 SSH255，本版远端输出与停点尚未验证，详见[验证说明](../../docs/verification.md)。下面的本地命令只检查脚本语法，不执行上述 SSH 操作。
+本机 x86-64 Linux 已运行 `run.sh`，并用本机 GDB 连 QEMU 回环调试端口命中三个内核停点，两项检查均为 1。这里的本机验证没有经过 SSH 转发。若暂时只想在当前目录检查脚本能否解析，可以运行下面两条命令。
 
 **在学习目录根目录运行：**
 
@@ -403,6 +451,4 @@ python3 -m py_compile scripts/linux_lab.py scripts/kernel_debug.py  # 本地仅�
 sh -n labs/linux/p1/run.sh  # 只做Shell语法检查，不执行Linux二进制或GDB。
 ```
 
-本地语法检查通过，仍不等于 Linux 程序或 guest 断点已运行。三条路径分别说明了已有与待验证的边界：运行时调用 main，用户程序以 syscall 请求 Linux，自制内核则在自有栈执行 C 并访问设备。
-
-后续用这些区别继续理解地址空间、进程和 fd，而不是把不同环境的同名函数视为同一个机制。具体业务对照见[项目实践](../../docs/system-practice.md)。
+在 Linux 进程里，`write` 可以交给已有内核处理。在 AiriOS 中，Limine 进入自有内核后，遇到 CPU 报告的异常也需要有自己的处理入口。下一章将沿这条启动路径接住一次真实的异常，保留出错时的寄存器和指令位置。

@@ -1,8 +1,8 @@
 # K11 · 让串口构建独立于图形支线
 
-第 10 章的一条 mem 已能经 UART 进入会话并返回统计。接下来报告异常、分配页面和操作设备都要复用这条通路，而这些能力不需要字体或窗口。因此默认构建只选择启动、文本与设备实现，缺少图形目录也应得到相同的串口内核。
+第 10 章的启动观察程序用 `mem` 验证了 UART 的来回路径。现在将这个串口版本作为默认构建。以后即使为同一份控制台加上窗口和绘图，仍可以用默认版本运行 `mem`，继续从终端查看内存。
 
-仍从一次 mem 输入出发：架构层提供轮询间的忙等提示，文本会话积累命令并生成结果，入口将新行发送回 UART。显示函数另外报告本次是否产生画面，扩展回调另外处理内置命令以外的请求。默认串口路径为这些可选消费者保留接口，输入与输出继续使用第 10 章已经建立的对象。
+先看选择发生在哪里。启动前，Make 将串口版 `airi_console_draw()` 连进内核；启动后，这个函数返回 `false`，入口因此报告 `[DISPLAY_SERIAL]`，接着继续用 UART 发出提示符和命令结果。等收到 `theme day` 这样的输入，默认会话没有额外的命令处理者，因此沿上一章的分支报告未知命令。可选图形版本只需在构建时提供自己的显示函数，在运行时为会话登记自己的命令处理者。
 
 接下来替换入口、控制台接口和 Makefile，增加架构提示、串口显示实现与主机检查；输入驱动、启动适配、基础库和镜像脚本保留。完成接口和各实现后再统一构建。主机检查则在最后直接调用基础库、启动验证、命令模型和扫描码转换器，检查它们各自在普通内存上的行为。
 
@@ -360,7 +360,9 @@ static void execute(struct airi_console *c) {  // 读取完整提交命令，更
     if (c->history_count == AIRI_HISTORY_SIZE) {  // 8条历史已满时腾出最后一个槽
 ```
 
-继续替换下一处窗口：
+### 让已有命令调用同一个公开输出函数
+
+`mem` 仍从 `c->boot` 统计 `AIRI_MEMORY_USABLE`。它交给输出环的格式和实参也保持原样，这一处编辑把局部的 `emit()` 调用接到刚公开的 `airi_console_print()`。先修改从 `help` 到 `mem` 的窗口，然后再更改列表查询和最后的命令分支。
 
 <!-- replace: kernel/console/console.c -->
 <!-- before -->
@@ -391,32 +393,6 @@ static void execute(struct airi_console *c) {  // 读取完整提交命令，更
         emit(c, "kernel / modules      %llu",  // 把本次查询字段按kernel / modules      %llu的格式保存到输出环
              (unsigned long long)(airi_memory_bytes(c->boot, AIRI_MEMORY_KERNEL) / 1024));  // 字节除1024转KiB，再按%llu约定提供unsigned long long
         emit(c, "%u firmware regions. No allocator accounting yet.", c->boot->region_count);  // 把本次查询字段按%u firmware regions. No allocator accounting yet.的格式保存到输出环
-    } else if (equal(start, "mem map")) {  // 完整匹配mem map时逐条输出实际物理范围
-        emit(c, "ID  PHYSICAL START   PHYSICAL END     TYPE");  // 将ID  PHYSICAL START   PHYSICAL END     TYPE保存为一条命令说明或身份记录
-        for (unsigned i = 0; i < c->boot->region_count; ++i) {  // 只遍历启动地图有效前缀，每项形成一行范围说明
-            airi_map_line(c, i, line, sizeof(line));  // 把第i条地图范围写入128字节临时行，下一步复制进命令输出环
-            emit(c, "%s", line);  // 把本次查询字段按%s的格式保存到输出环
-        }
-    } else if (equal(start, "devices")) {  // 完整匹配devices时显示当前固定设备端点
-        emit(c, "NAME    CLASS     CONFIGURATION");  // 将NAME    CLASS     CONFIGURATION保存为一条命令说明或身份记录
-        for (unsigned i = 0; i < 3; ++i) {  // 逐项输出当前约定的3个设备说明
-            airi_device_line(c, i, line, sizeof(line));  // 把第i个固定设备描述写入临时行，随后emit保存
-            emit(c, "%s", line);  // 把本次查询字段按%s的格式保存到输出环
-        }
-    } else if (equal(start, "log")) {  // 完整匹配log时逐条显示有序启动记录
-        for (unsigned i = 0; i < airi_journal_count(); ++i) {  // 按8条启动记录的有效下标查询并显示
-            airi_journal_line(c, i, line, sizeof(line));  // 把第i条启动事件格式化到临时行，再追加到输出环
-            emit(c, "%s", line);  // 把本次查询字段按%s的格式保存到输出环
-        }
-    } else if (equal(start, "clear"))  // 完整匹配clear时清可见输出环而不重置累计逻辑号
-        c->line_count = 0;  // 清除可见历史行数，累计逻辑行号仍保留
-    else if (!airi_memcmp(start, "echo ", length < 5 ? length : 5) && length >= 5)  // 最多比较当前长度与5的较小值，再要求至少5字节，确认echo加空格前缀
-        emit(c, "%s", start + 5);  // 略过echo和空格这5字节，将余部作为本条输出
-    else  // 前一分支未成立时执行下方替代操作
-        emit(c, "%s: unknown command. Type help.", start);  // 把本次查询字段按%s: unknown command. Type help.的格式保存到输出环
-    emit(c, "");  // 在输出环中保存一条空行，为后续显示保留间隔
-}
-bool airi_console_key(struct airi_console *c, int key) {  // 消费一个逻辑键并报告显示状态是否变化
 ```
 <!-- after -->
 ```c
@@ -446,6 +422,44 @@ bool airi_console_key(struct airi_console *c, int key) {  // 消费一个逻辑�
         airi_console_print(c, "kernel / modules      %llu",  // 把本次查询字段按kernel / modules      %llu的格式保存到输出环
              (unsigned long long)(airi_memory_bytes(c->boot, AIRI_MEMORY_KERNEL) / 1024));  // 字节除1024转KiB，再按%llu约定提供unsigned long long
         airi_console_print(c, "%u firmware regions. No allocator accounting yet.", c->boot->region_count);  // 把本次查询字段按%u firmware regions. No allocator accounting yet.的格式保存到输出环
+```
+
+### 在所有内置命令之后尝试扩展回调
+
+下面从 `mem map` 分支开始。列表查询将临时数组的文字逐行存入同一个环，`clear` 仍直接清除可见行数。接到 `theme day` 时，这些分支都没有接受它，最后才来到 `c->extension && ...`。串口入口没有给 `extension` 赋值，初始化时清零的函数指针让右侧调用跳过，于是走 `else` 写出未知命令。若将来某个已安装的回调返回 `true`，这里就让本轮回调自己留下的输出进入串口或显示路径。
+
+<!-- replace: kernel/console/console.c -->
+<!-- before -->
+```c
+    } else if (equal(start, "mem map")) {  // 完整匹配mem map时逐条输出实际物理范围
+        emit(c, "ID  PHYSICAL START   PHYSICAL END     TYPE");  // 将ID  PHYSICAL START   PHYSICAL END     TYPE保存为一条命令说明或身份记录
+        for (unsigned i = 0; i < c->boot->region_count; ++i) {  // 只遍历启动地图有效前缀，每项形成一行范围说明
+            airi_map_line(c, i, line, sizeof(line));  // 把第i条地图范围写入128字节临时行，下一步复制进命令输出环
+            emit(c, "%s", line);  // 把本次查询字段按%s的格式保存到输出环
+        }
+    } else if (equal(start, "devices")) {  // 完整匹配devices时显示当前固定设备端点
+        emit(c, "NAME    CLASS     CONFIGURATION");  // 将NAME    CLASS     CONFIGURATION保存为一条命令说明或身份记录
+        for (unsigned i = 0; i < 3; ++i) {  // 逐项输出当前约定的3个设备说明
+            airi_device_line(c, i, line, sizeof(line));  // 把第i个固定设备描述写入临时行，随后emit保存
+            emit(c, "%s", line);  // 把本次查询字段按%s的格式保存到输出环
+        }
+    } else if (equal(start, "log")) {  // 完整匹配log时逐条显示有序启动记录
+        for (unsigned i = 0; i < airi_journal_count(); ++i) {  // 按8条启动记录的有效下标查询并显示
+            airi_journal_line(c, i, line, sizeof(line));  // 把第i条启动事件格式化到临时行，再追加到输出环
+            emit(c, "%s", line);  // 把本次查询字段按%s的格式保存到输出环
+        }
+    } else if (equal(start, "clear"))  // 完整匹配clear时清可见输出环而不重置累计逻辑号
+        c->line_count = 0;  // 清除可见历史行数，累计逻辑行号仍保留
+    else if (!airi_memcmp(start, "echo ", length < 5 ? length : 5) && length >= 5)  // 最多比较当前长度与5的较小值，再要求至少5字节，确认echo加空格前缀
+        emit(c, "%s", start + 5);  // 略过echo和空格这5字节，将余部作为本条输出
+    else  // 前一分支未成立时执行下方替代操作
+        emit(c, "%s: unknown command. Type help.", start);  // 把本次查询字段按%s: unknown command. Type help.的格式保存到输出环
+    emit(c, "");  // 在输出环中保存一条空行，为后续显示保留间隔
+}
+bool airi_console_key(struct airi_console *c, int key) {  // 消费一个逻辑键并报告显示状态是否变化
+```
+<!-- after -->
+```c
     } else if (equal(start, "mem map")) {  // 完整匹配mem map时逐条输出实际物理范围
         airi_console_print(c, "ID  PHYSICAL START   PHYSICAL END     TYPE");  // 将ID  PHYSICAL START   PHYSICAL END     TYPE保存为一条命令说明或身份记录
         for (unsigned i = 0; i < c->boot->region_count; ++i) {  // 只遍历启动地图有效前缀，每项形成一行范围说明
@@ -486,7 +500,7 @@ bool airi_console_key(struct airi_console *c, int key) {  // 消费一个逻辑�
 
 CASE 用 patsubst 去掉 desktop- 前缀，desktop-no-framebuffer 得 no-framebuffer，用来选故障宏。产物目录仍用完整 PROFILE，所以 build/normal 与 build/desktop-normal 不共用对象。另一个 filter 检查 MAKECMDGOALS，只在 ui-preview、ui-test、lab-editor 这些显式动作时读取图形动作规则；本章 all/host-test 均不会进入。
 
-**完整替换 `Makefile`：**
+**完整替换 `Makefile`。先写工具、产物目录和显示实现的选择。**
 
 <!-- write: Makefile -->
 ```make
@@ -514,6 +528,14 @@ else # 没有desktop-前缀时只选择串口实现。
 # 串口实现没有字体、绘图与桌面状态。
 SOURCES += kernel/console/serial_display.c
 endif # 结束当前可选图形分支。
+```
+
+普通 `normal` 在上一段增加的是 `kernel/console/serial_display.c`，因此 `$(OBJECTS)` 中将出现 `build/normal/kernel/console/serial_display.o`。如果改用 `desktop-no-framebuffer`，前面的条件会改选图形源码，当前这段则用 `CASE` 去掉 `desktop-`，得到 `no-framebuffer`。这样两套显示实现可以共用 `AIRI_TEST_NO_FRAMEBUFFER` 表示的故障条件，同时仍把编译产物放在不同目录。
+
+**继续追加对象路径、编译选项和故障配置。**
+
+<!-- append: Makefile -->
+```make
 # 去掉图形前缀后，两种呈现方式使用同一故障配置含义。
 CASE := $(patsubst desktop-%,%,$(PROFILE))
 # patsubst把每个.c相对路径改为当前OUT下的.o，汇编入口对象另加入。
@@ -767,9 +789,11 @@ static void boot_tests(void) {  // 每次只损坏一项，具体失败原因不
 }
 ```
 
-合法启动副本也供会话组使用。type 将一条名称逐字送入再回车，contains 只查仍保留的逻辑行；下面的 console_tests 由这两个助手观察同一会话的连续变化。
+### 用同一会话观察命令输出与历史恢复
 
-**继续追加命令与扫描状态检查：**
+合法启动副本也供会话组使用。`type(&c, "   mem  ")` 将带空格的文字逐个送进会话，最后一个换行触发分派。整理后的命令应能在环中留下 4096 KiB 的结果。`contains()` 针对 `total_lines - line_count` 至最新一行逐项读取，找到的是会话仍保留的文字。连续完成五条命令后，它们仍属于同一个 `c`。此时再输入 `x` 而不提交，按一次向上键应把输入字段临时换成上一条命令 `devices`，按向下键则从 `draft` 恢复这个 `x`。
+
+**继续追加两个观察助手，并开始编写 `console_tests()`。**
 
 <!-- append: tests/unit/base_test.c -->
 ```c
@@ -806,6 +830,16 @@ static void console_tests(void) {  // 检查命令、历史、环形输出、容
     assert(!strcmp(c.input, "x"));  // 历史浏览不能丢掉先前草稿x。
     airi_console_key(&c, 8);      // ASCII退格删除草稿最后字节。
     assert(c.input_length == 0);  // 删除唯一字节后输入长度归零。
+```
+
+### 填满输入和输出，再核对能看到的范围
+
+刚才退格后已经回到空输入。接下来连续送 100 个 `a`，读回的长度仍应为 63，最后一个数组位置应保留 NUL。提交后，再运行 400 次 `echo ring`。历史最多保留八条，输出环最多保留 256 行，累计行号继续增加。用 `c.total_lines - 2` 找到最近一次的回显，而早期的逻辑行 0 此时应返回空串。紧接着的 `clear` 让旧行全部不可见，分派结束时仍会追加一条新的空行。
+
+**继续在 `console_tests()` 中追加容量和清除检查。**
+
+<!-- append: tests/unit/base_test.c -->
+```c
     for (unsigned i = 0; i < 100; ++i)  // 多次输入故意超过命令缓冲有效容量。
         airi_console_key(&c, 'a');  // 单个ASCII字符持续尝试追加。
     assert(c.input_length == AIRI_COMMAND_SIZE - 1 && c.input[AIRI_COMMAND_SIZE - 1] == 0);  // 容量包含NUL，截断时仍必须正确终止。
@@ -820,6 +854,18 @@ static void console_tests(void) {  // 检查命令、历史、环形输出、容
     unsigned count = c.commands;  // 记录空白提交前累计命令数。
     type(&c, "    ");  // 全空白输入不构成实际命令。
     assert(c.commands == count);  // 空白提交不得增加命令计数。
+```
+
+### 分别核对模型翻页和键盘解码
+
+先直接交给控制台 `AIRI_KEY_F2` 与翻页事件。两项地图只有一页，所以第一次向后翻仍停在页 0。将本轮观察用的条目数量改为 128，再重复同一事件，应该停在页 10。这里核对的是页号，过程中没有调用画图函数。
+
+接下来将扫描字节交给第 10 章的 `airi_keyboard_decode()`。例如按住左右两个 Shift 后释放左侧，右侧的状态仍在，`0x1e` 应交出大写 `A`；释放右侧后，同样的 `0x1e` 应得到小写 `a`。测试直接调用解码函数，所以能在主机检查这组状态，真实键盘的连接留到 K12 运行。
+
+**追加翻页与扫描状态检查，闭合 `console_tests()`。**
+
+<!-- append: tests/unit/base_test.c -->
+```c
     airi_console_key(&c, AIRI_KEY_F2);   // 键事件切到内存页面。
     assert(c.view == AIRI_VIEW_MEMORY);  // 功能键转换必须选择对应视图。
     airi_console_key(&c, AIRI_KEY_PAGE_DOWN);  // 内存页面尝试向后翻一页。

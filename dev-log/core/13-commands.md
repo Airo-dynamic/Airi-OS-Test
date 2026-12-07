@@ -1,8 +1,8 @@
 # K13 · 把已有构建、运行与观察收拢为统一入口
 
-构建镜像、启动机器与送入 mem 都已有独立实现。现在给它们建立日常入口：`./airios run` 依次准备材料、构建并交互运行，`./airios test` 组织主机算法、四种启动和输入观察。每个动作继续等待原有函数的结果，失败沿异常返回入口。
+上一章要在 Python 中自己组合 `make_command()`、`boot.check()` 和 `check_console()`，才能依次构建镜像、观察启动并输入命令。日常改动时，我们希望在学习目录运行 `./airios run`，等提示符出现后，用键盘输入 `mem` 直接查看内核的结果。需要重跑上一章的观察时，则执行 `./airios test`。
 
-新增 manage.py 与根目录 airios；Makefile、boot.py、console_test.py 继续负责实际工作。doctor 将先检查工具并真正编译、检查 ELF，再由 run 取得终端交互。默认仍是串口目标。
+这两个命令都从根目录的 `airios` 进入 `scripts/manage.py`。以 `run` 为例，Python 先调用准备脚本核对第 02 章锁定的材料，再用 Make 生成 `build/normal/airios.iso`，最后将 QEMU 的虚拟串口接到当前终端。已有的构建、启动与输入函数继续执行各自的工作，新入口负责按顺序把参数交给它们。
 
 <a id="command-entry"></a>
 
@@ -14,11 +14,7 @@
 
 例如 base.c 的一条编译行经 shlex.split 按 Shell 引号恢复 argv，tokens 中 -c 后的 `kernel/lib/base.c` 成为 source。写入条目的 directory 是 ROOT，file 是 ROOT/source，arguments 保留整张 tokens。clangd 以后读取这个 JSON 对象，才知道这份源码实际采用的目标、头路径和宏；规则变化也随下一次导出进入数据库。
 
-## 链接完成以后，检查是否仍依赖外部运行时
-
-inspect_elf 消费当前 profile 的 ELF，不看另一目录的旧产物。readelf 的 INTERP 说明需要解释器，NEEDED 说明动态库，nm -u 列未定义符号；当前独立内核不能等主机动态链接器来补它们，还必须是 x86-64 ET_EXEC。任一不符都停止，通过后才保存 kernel-elf.txt。文件检查没有执行入口，实际行为仍交启动和输入观察。
-
-**新建 `scripts/manage.py`：**
+**新建 `scripts/manage.py`，先写公共调用和普通配置的编辑器参数。**
 
 <!-- write: scripts/manage.py -->
 ```python
@@ -57,7 +53,9 @@ def build(profile):  # 给指定配置调用同一Make规则，普通配置额�
         compilation_database()  # 普通配置才导出clangd数据库。
 ```
 
-normal 的 build 先完成实际构建，再导出编译数据库。现在还要独立检查刚生成的文件：inspect_elf 的 binary 指向当前 profile 的 airios.elf，readelf/nm 都消费这一个路径，报告合格后才保存 artifacts/kernel-elf.txt。这一步读取文件结构，没有运行 guest。
+## 链接完成以后，检查是否仍依赖外部运行时
+
+`build("normal")` 先完成实际构建，再导出编译数据库。`doctor` 还要让 `inspect_elf("normal")` 打开同一个 `build/normal/airios.elf`。如 ELF 包含 `INTERP`，启动这个文件还需要加载解释器；如动态表包含 `NEEDED`，还需要加载对应动态库。`llvm-nm -u` 列出未定义符号。自己的内核入口接管运行环境，所以这里要求这三类依赖都不存在，同时核对机器类型为 x86-64、文件种类为静态 `ET_EXEC`。全部通过后，函数才将报告写到 `artifacts/kernel-elf.txt`。
 
 **继续追加 ELF 检查：**
 
@@ -123,7 +121,7 @@ def doctor():  # 查工具与版本，再实际准备和构建内核以验证环
 
 `./airios run --profile normal` 经 argparse 成为 Namespace，args.action 为 run、args.profile 为 normal。action 是位置参数，profile 带值，graphics 的 store_true 是开关，省略为 False、出现为 True；choices 在分派前拒绝拼写错误。parse_args 默认从 sys.argv 去掉程序名后读取。
 
-run 先 prepare，再 build，最后形成 QEMU 参数并启动。图形 import 留在实际分支中：图形 run 需 G24 资产校验，完整 ui-test 需 G26 模型与截图工具；默认不打开它们。Linux 在 L01、learn/snapshots 在工具附录才有实现，当前使用已经闭合的 doctor/build/run/test，docs-check 为独立动作。
+这次的 `run` 会继续经过 `prepare()`、`build()` 和 QEMU 启动。在此之前，入口也要分派无需启动的动作。比如 `doctor` 自己负责准备并编译，执行完可以直接返回。其余章节需要的模块先把入口留在自己的动作中，等学到 L01、T01–T03 或图形路线后再写相应实现。运行普通 `./airios run` 时，`args.graphics` 为假，因此也不会导入字体校验或主机窗口模块。
 
 test 先运行主机检查，再构建四个配置并等启动，最后三次 UART/PS/2；启动与输入结果分别保存在 JSON 数组，任一异常终止。它们各自仍用上章的完成条件，总入口不弱化判断。
 
@@ -150,7 +148,7 @@ def main():  # 解析统一入口动作，并把它交给先前实现的脚本�
 
 parse_args 已将这次 run/normal 保存到 args。下面先处理能够直接结束的独立动作和按需导入；本次 run 不符合它们，会继续走到共享 prepare，再进入构建分派。learn 入口的特殊参数切片仍在解析器之前处理。
 
-**继续追加独立动作与材料准备：**
+**继续追加直接返回的动作分支。下一段接上需要先准备材料的动作。**
 
 <!-- append: scripts/manage.py -->
 ```python
@@ -182,6 +180,16 @@ parse_args 已将这次 run/normal 保存到 args。下面先处理能够直接�
     if args.action=='doctor':  # doctor自己按需准备和构建。
         doctor()  # 查工具、构建、生成编辑器参数并检查ELF。
         return    # 环境检查结束。
+```
+
+### 为构建、运行和检查取得同一批外部材料
+
+普通 `run` 走到这里，调用 `prepare()` 核对固件、引导器和协议头。任一材料取不到，异常就回到文件入口报告，构建和启动都没有开始。接下来沿用 `args.profile` 中的配置。只有显式选择图形时，才将 `normal` 改写成 `desktop-normal`，使编出的对象和镜像进入另一个目录。
+
+**在 `main()` 内继续追加准备和调试分支。**
+
+<!-- append: scripts/manage.py -->
+```python
     prepare()  # 下载并校验当前锁定引导器、协议头与固件。
     if args.graphics:  # 图形和串口使用不同产物目录，不复用旧目标。
         args.profile = 'desktop-' + args.profile  # 如 normal 变为 desktop-normal。
@@ -191,9 +199,11 @@ parse_args 已将这次 run/normal 保存到 args。下面先处理能够直接�
         return  # 调试记录完成后结束本动作。
 ```
 
-走到这里，所选动作已有锁定材料，graphics 也已决定实际 profile。本次 run 将走最后的 else：build(normal) 结束后再形成 QEMU 参数。test 则走另一分支，依次调用已有主机、启动和输入观察，每项仍按自己的完成条件返回。
+### 将 K12 的启动和输入观察接到 `test`
 
-**继续追加 test 与交互运行分派，闭合 main：**
+`./airios test` 先让 `host-test` 运行 K11 的主机程序。主机检查通过后，`profiles` 依次给出四个配置，每轮 `build(profile)` 完成后才将这次的镜像交给 `check(profile)`。例如 `missing-memory` 对应的结果来自实际出现的缺地图错误。四份结果收齐后才写 `boot-tests.json`，接着再依次验证 UART、无显示时的 UART 与 PS/2，把三次实际结果写到 `console-tests.json`。
+
+**继续追加 `test` 分派，下一段从 `else` 开始。**
 
 <!-- append: scripts/manage.py -->
 ```python
@@ -212,6 +222,16 @@ parse_args 已将这次 run/normal 保存到 args。下面先处理能够直接�
         prefix = 'desktop-' if args.graphics else ''  # 本轮输入验证选择同一呈现方式。
         console_results=[check_console(prefix+'normal'),check_console(prefix+'no-framebuffer'),check_console(prefix+'normal',uart_input=False)]  # 顺序验证normal UART、无帧缓冲UART与normal PS/2三条真实输入路径。
         (ROOT/'artifacts'/('desktop-console-tests.json' if args.graphics else 'console-tests.json')).write_text(json.dumps(console_results,indent=2)+'\n')  # 保存三次实际输入验证结果。
+```
+
+### 将当前终端交给正在运行的内核
+
+现在回到 `./airios run --profile normal`。它跳过测试分支，先用 `build(args.profile)` 构建普通镜像。仅执行 `build` 的话这里就结束；`run` 接着用 K12 的 `command()` 取得完整 QEMU 参数。列表中 `-serial` 后原来的值形如 `file:.../serial.log`，替换为 `mon:stdio` 后，QEMU 就把当前终端用于输入输出。我们键入的 `mem` 进入虚拟 UART，内核回送的统计在同一个终端出现。
+
+**最后追加构建与交互分派，闭合 `main()`。**
+
+<!-- append: scripts/manage.py -->
+```python
     else:  # 普通build/run/debug共用指定配置构建路径。
         build(args.profile)  # build/run/debug先构建调用者选择的配置。
         if args.action!='build':  # 单独构建到此结束，run和debug继续启动虚拟机。
@@ -352,7 +372,9 @@ chmod +x airios  # 为已写出的shell入口添加执行位。
 ./airios doctor  # 实际校验工具、依赖和独立ELF。
 ```
 
-doctor 应显示所选版本与 PASS ELF，artifacts 保存路径、版本和 ELF 报告。接着 `./airios run` 在 READY/airi> 后接受 mem，回车再返回本次地图总量，Ctrl-A 后 X 退出；`./airios test` 则自动执行主机检查、四种启动和三次输入观察。
+看到 `PASS ELF` 后，可以从 `artifacts/toolchain.json` 查看实际工具路径和版本，从 `artifacts/kernel-elf.txt` 查看本次产物的头和装载段。如果在 `OK clang` 后停在其他工具的查找错误，先处理报错指名的工具；若所有工具都已打印，却仍未出现 `PASS ELF`，就按后续的依赖准备、编译或 ELF 检查错误排查。
+
+接着运行 `./airios run`。等内核写出 `airi> `，键入 `mem` 并按回车，应看到可用、保留和内核占用三行汇总。按 Ctrl-A 再按 X，由 QEMU 结束这次交互。想一次复跑主机、启动和输入观察时，运行 `./airios test`，在终端和 `artifacts/` 中查看这次各配置的结果。
 
 从 00 的一次版本命令走到这里，主机工具已经能够把自己写的源码编成内核，固件和引导器负责最初装载，自己的栈与 C 入口开始执行，再通过 UART 接受 mem 并返回结果。日常入口将同一条路径保留下来，后面发生异常或新增设备时仍可用它取得日志。
 

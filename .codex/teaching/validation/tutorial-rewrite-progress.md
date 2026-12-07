@@ -17,13 +17,17 @@
 
 ## 从虚拟键盘到统一入口
 
-- [ ] 09 `console.h` 定义命令编辑和历史状态，`console.c` 沿字符进入、退格、回车、命令参数、结果落入日志与回看历史的顺序复读。用 `labs/tutorial/console.c` 实际输入核对每一条分支。
-- [ ] 10 `console.h` 扩展输入，`input.c` 分开 COM1 读字节、键盘扫描码与可见字符，`main.c` 接事件循环和串口输出。讲完 Makefile 和 `first_input.py` 如何让主机把输入交给真实 guest。
-- [ ] K11 对照前章实际编辑，按串口源码归属、主函数与构建输入、可选图形接口的边界拆分。
-- [ ] K12 从启动完成到发送输入、等待回应和诊断出错，区分串口标记与宿主脚本的退出状态。
-- [ ] K13 遍历统一驱动入口及每条被委托的构建、运行和观察命令，沿命令参数接过 K12 的观察结果。
-- [ ] L01 从 K13 后首次在 Linux 执行的程序入手，区分汇编入口、C 调用、系统调用和实际结果。
+- [x] 09 `console.h` 定义事件和会话的存储，`console.c` 沿字符进入、回车提交、命令分派、输出环和回看历史的顺序复读。`labs/tutorial/console.c` 逐字运行六条实际命令，核对 4096 KiB 和未知命令输出。
+- [x] 10 `console.h` 扩展输入，`input.c` 分开 COM1 读字节、键盘前缀和 Shift 状态，`main.c` 接事件循环和串口输出。讲完 Makefile 和 `first_input.py` 如何等本次启动标记，再逐条提交与核对。实际跑通六笔 UART 命令，并从日志找到独立的回显行。
+- [x] K11 `arch.h`、`cpu.c` 把轮询提示交给架构层，`serial_display.c` 向 `main.c` 回报实际显示状态。沿默认 `normal` 展开 Makefile 选择，再用同一会话讲 `console.h` 的回调、`console.c` 的输出接口和未知命令。运行 `base_test.c` 的内存、格式化、启动、会话、键盘输入。
+- [x] K12 `boot.py` 分开共享机器参数、独立固件变量、QMP 会话、串口结果和正常/故障收尾。`console_test.py` 依次追单条命令、完成标记和两条实际设备通路，实测四种配置启动和三次输入。
+- [x] K13 `manage.py` 从构建参数与 ELF 到各子命令，`airios` 传递 shell 参数；按实际消费者说明 `.clangd`、`.clang-format` 与 `.gitignore`。`boot/AiriBoot/Makefile` 实际报告当前状态，build 退出 2。
+- [x] L01 `ordinary.c` 沿 shell 参数到 libc，`raw_start.S` 沿文件描述符 1 到 `write` 与退出。解释 `run.sh` 的两次直接运行、两次 GDB 与结果判断，拆分 `linux_lab.py` 的传输和 `kernel_debug.py` 的三个停点。执行本机 Linux 实验和本机 GDB 对 QEMU 的调试。
 - [ ] T01–T03、T04 从 L01 分出。按正文解析、检查点按序写入、切换固定 Git 来源、保护快照、记录进度的实际改动细分。复读已认可的 T04 并复跑既有九项替换观察。
+
+09 和 10 从各自的检查点独立重建。09 的主机程序显示 4096 KiB、`theme day` 的错误和 `commands=6`。10 从 QEMU 的串口收回全部六次应答，从串口日志还看到命令行之后独立的 `serial-mainline`。两章的命令块使用独立的 `sh -eu`。在已有成功产物的隔离目录中，09 暂时移开 C 输入，10 设置空 `AIRI_CLANG`，两次都退出 1，分别停在编译失败和工具选择失败处。
+
+K11–K13 的原有命令全部通过。K13 的 `./airios test` 另外通过主机检查、四次启动和三次输入。实际在伪终端运行 `./airios run --profile normal`，等提示后输入 `mem`，看见统计与 `commands=1`，再从 QEMU 正常退出。L01 在 Linux `6.18.60-2-cachyos-lts` 执行原有 `run.sh`。GDB 观察到 `number=1 fd=1 length=47` 与 `result=47`，返回地址与 `airi_after_write` 相同；关闭标准输出后 `raw` 返回 1。本机 GDB 达到 QEMU 三个停点，`AIRI_STACK_OK` 和 `AIRI_KERNEL_ABI_OK` 均为 1。两条 SSH 包装的远端传输和转发未重跑。
 
 ## 后续学习顺序
 
