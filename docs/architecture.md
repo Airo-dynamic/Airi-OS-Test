@@ -21,7 +21,7 @@ OVMF → Limine → entry.S → Limine 适配 → AiriBootInfo → kernel_main
 | --- | --- | --- |
 | macOS/Linux 构建主机 | Python、Make、LLVM、QEMU，由主机操作系统提供服务 | 工具选择、独立 ELF、镜像和主机检查 |
 | QEMU guest | 自有内核、UART/PS2、自有四级页表与内核堆 | 启动、权限、用户进程、文件/管道、块设备与完成结果 |
-| x86-64 Linux | L01–L08 的用户程序与观察工具，服务来自 Linux 内核 | L06 已在本机编译、运行并跟踪。其他实验及远端连通性见各阶段记录 |
+| x86-64 Linux | L01–L08 的用户程序与观察工具，服务来自 Linux 内核 | 已在本机逐章重建并运行。L04 的直接 I/O 对齐查询未获字段；本轮走本机路径 |
 | 可选 macOS 图形参考 | Cocoa、共享 C 代码和 reference provider | 窗口、会话内文件操作、编辑与错误反馈 |
 
 内核直接访问 UART 设备，Linux 用户程序则通过 write 系统调用请求 Linux 服务。可选图形中的 ui_backend 是同步函数指针接口，由调用方与 provider 在同一进程中执行，尚未经过自己的 syscall 或跨进程传输。当前run从初始注册表选择静态ELF，不能装载任意宿主路径；run sh进入用户shell，由它fork/exec/wait运行目录中的程序。

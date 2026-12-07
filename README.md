@@ -2,7 +2,9 @@
 
 在终端运行一个程序时，我们习惯了用文件描述符读数据。`read()` 可能立即返回，也可能要等一段时间才继续。这个等待发生以后，谁记住了程序原来的执行位置？设备把数据送回来时，内核又怎么知道该让哪次读取继续？AiriOS 从一台固定的 x86-64 虚拟机开始，逐步写出内核，让这些动作能用自己实现的代码观察。
 
-从 [开发教程](dev-log/README.md) 建立自己的学习目录。已经做完 02 的读者可以在原目录接着写 [03 的字节搬运](dev-log/core/03-bytes.md)，再用同一个基础库形成 [04 的第一行日志文字](dev-log/core/04-format.md)。等串口、内存、用户进程和设备请求逐步接好，到了 [K33](dev-log/core/33-shell-pipeline.md)，就能在来宾的 shell 中输入 `demo`，顺着实际程序看它如何取得内存、打开文件、等待设备并继续执行。Linux 对照沿另一套实际系统接口观察相近的问题。已有 [L06 的本机实测](dev-log/linux/06-epoll.md#epoll-observe)，各阶段的验证范围见 [验证记录](docs/verification.md)。
+从空的学习目录开始，先写能在主机运行的小程序。到第 03 章，可以让同一数组里的 `ABCDE` 向两个方向搬运，第 04 章继续用这些字节函数生成第一行日志文字。到了 K33，可以在虚拟机的 shell 中输入 `demo`，观察一个新进程怎样取得内存、打开文件、等待设备并继续执行。之后再从一次真实的线程等待进入共享分配、通知和互斥；各章可以在已经完成的检查点继续。[开发教程](dev-log/README.md)
+
+八章 Linux 对照已在本机 x86-64 Linux 执行，可直接跟着章末实验取得自己的系统调用日志。其中 L04 的直接 I/O 取决于实际文件系统提供的对齐信息。各阶段的运行结果及环境见 [验证记录](docs/verification.md)。
 
 ## 默认从串口运行
 
@@ -15,7 +17,7 @@
 ./airios test
 ```
 
-run 启动的是 QEMU 中的 guest，主机终端通过 UART 与它交互；终端里的提示符不是主机 shell。可以输入 help、mem、mem map、devices、log、echo、programs 和 run hello/run processes/run files/run pipes/run waits/run async/run storage/run recover。输入 run sh 进入用户态 shell；此时输入 demo，shell 会 fork 孩子再 exec。输入 exit 才回到内核 monitor；programs、storage、recover 也可从用户 shell 直接输入。按 Ctrl-A 后按 X 退出 QEMU。test 运行八组 ASan/UBSan 主机检查、九种带超时启动、三条 UART/PS/2 输入路径、一组真实用户 shell 会话、十二代常驻 init 服务与三次存储/I/O 会话启动（含跨 QEMU 恢复和真实限速）。
+`./airios run` 启动 QEMU，主机终端通过 UART 与虚拟机交互。在 `airi>` 输入 `mem` 可查内核内存，输入 `run sh` 进入用户 shell。在 `sh>` 输入 `demo`，shell 会启动孩子执行一次文件与设备读写，等它退出再继续。输入 `exit` 回到内核提示符，按 Ctrl+A 再按 x 关闭 QEMU。完整的 `./airios test` 复跑主机检查、正常与故障启动、串口和 PS/2 输入、用户 shell、常驻 init 和设备恢复。
 
 主机需要 Python 3.12+、LLVM/LLD、GNU Make、QEMU、xorriso 和 mtools。macOS 可执行 `brew install python llvm lld qemu xorriso mtools make`。虚拟机固定为 q35、单 CPU、256 MiB 和 OVMF UEFI，Apple Silicon 使用 TCG。工具选择、外部来源与依赖校验由教程 00–02 展开。 Apple Silicon 上若 `python3 --version` 仍显示系统旧版，可先执行 `export PATH="/opt/homebrew/bin:$PATH"`，再运行上述命令。
 

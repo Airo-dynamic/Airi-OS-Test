@@ -1,8 +1,8 @@
 # K65 · pthread互斥的默认类型与对象寿命
 
-已有airi_mutex_lock接收有限tick预算，失败返回负错误。现在给pthread源码提供lock、trylock、unlock及静态／动态初始化，继续运行同一个底层锁。公开pthread_mutex_lock没有总超时参数，内部一次等待到期不能直接变成公开失败；默认重入和错误所有者行为也必须明确。
+K54 的 `airi_mutex_lock()` 接受有限节拍预算。把这种锁提供给调用 `pthread_mutex_lock()` 的程序时，调用者没有传入总时限，等过一次内部截止还得继续等待。本章输入 `pthread-mutex`，让主实际持锁 205 个节拍，工作者内部等待在 200 节拍到期后再次尝试，最终应在主释放时取得所有权并正常返回。
 
-从 K64 的同一目录继续。本节将DEFAULT映到已实现的ERRORCHECK，提供互斥属性类型的初始化、查询、设置和销毁。NORMAL、RECURSIVE等未支持策略明确拒绝，不用相同名字冒充其他行为。线程创建的pthread_attr_t仍与这里的pthread_mutexattr_t不同，create的非NULL属性限制没有因此解除。
+下面还要确定另三项行为：初始化选择哪种锁、取得后再由自己调用加锁会发生什么、以及不拥有锁的人解锁会得到什么。本章将默认策略设为已实现的 `ERRORCHECK`，属性从 `pthread_mutexattr_t` 传入。观察程序分别使用静态初始化、动态初始化和属性对象，最后沿同一个底层锁复跑。
 
 <a id="pmutex-default-policy"></a>
 ## 默认映射决定自锁和错误释放怎样报告

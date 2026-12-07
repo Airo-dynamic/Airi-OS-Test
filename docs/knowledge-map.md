@@ -2,18 +2,18 @@
 
 这张地图用于带着一个具体疑问回查课程。例如“同一个指针为什么在父子中读到不同值”进入任务与进程，“设备已经完成为什么还不能 free buffer”进入提交与完成。先用下表找到机制所在的阶段，再沿后面的检查点说明追到同一对象的后续变化。Linux 的实际验证状态单独列出；它不随 guest 实现完成而自动改变。
 
-“亲手实现”指教程提供完整的自有实现，可按相应停点从前一阶段写出。Linux 实验是否已运行，按当时的系统、调用日志与程序输出记录。下表中 L06 的状态来自本机 Linux 实测，待实测项目仍可通过对应章节查看具体操作。
+下表中的 Linux 实验均已在本机 x86-64 Linux 独立重建并执行。可从对应章节按命令重跑。直接 I/O、远端传输等另有条件的操作按实际环境记录。[运行验证](verification.md)
 
 | 路径 | 教程中的实现 | Linux对照状态 | 阶段边界与后续变化 |
 | --- | --- | --- | --- |
-| 入口与调用 | [00–K13](../dev-log/core/README.md)：独立ELF、引导合同、串口、字节库 | [L01](../dev-log/linux/01-entry.md)普通C/_start、GDB/反汇编，待实测 | Limine引导；AiriBoot另列 |
-| 异常与内存 | [K14–K17](../dev-log/core/14-exceptions.md)：IDT/TSS、页池、四级表、权限、堆 | [L02](../dev-log/linux/02-memory.md)mmap、RSS、缺页、权限，待实测 | 低1GiB页池、4KiB页、K38堆按64KiB增长至1MiB；无COW/SMP |
-| 任务与进程 | [K18–K23](../dev-log/core/18-timer.md)：PIT/PIC、独立栈、ring3、int80、ELF、fork/exec/wait | [L03](../dev-log/linux/03-process.md)COW、PID、FD继承，待实测 | K23 为单执行者静态 ELF、复制 fork；K41 加 x87/SSE2，K52 起共享执行，K63–K64 放宽创建/join；仍无信号 |
-| 文件与流 | [K24](../dev-log/core/24-files.md)、[K28–K29](../dev-log/core/28-pipes.md)：FD/OFD、共享偏移、RAM文件、管道与等待 | [L04](../dev-log/linux/04-storage.md)向量短I/O、EINTR、缓存与直接I/O，待实测 | 平坦8文件、24打开对象、4条64字节管道；非完整POSIX |
-| 设备与恢复 | [K25–K27](../dev-log/core/25-block-device.md)：VirtIO DMA、FLUSH、有界超时、CRC提交日志与恢复 | [L04](../dev-log/linux/04-storage.md)预分配、文件/目录同步、替换，待实测 | legacy PCI、单在途；K40增加IRQ提示、used收集与PIT后备；模型故障和QEMU进程重启不等于物理掉电 |
-| 等待与通知 | [K29](../dev-log/core/29-wait-queues.md)：保存请求、阻塞、唤醒、有限条件等待 | [L05](../dev-log/linux/05-threads.md)条件变量/futex 待实测。[L06](../dev-log/linux/06-epoll.md) LT/ET、TCP 背压与半关闭已在本机 Linux 实测 | K53 起私有 futex，K54–K56 接互斥、共享 malloc 与 TCB；K62–K68 提供有界 pthread 源码子集，尚无完整条件变量/socket；单 CPU 内核不可抢占 |
-| 提交与完成 | [K30–K32](../dev-log/core/30-block-begin-poll.md)：begin/poll、SQ/CQ、cookie、handle、epoch、退出晚完成 | [L07](../dev-log/linux/07-uring.md)liburing、部分提交、短读、错误CQ，待实测 | 注册buffer是内核副本，非Linux ABI或零拷贝固定页 |
-| 完整工作流 | [K33](../dev-log/core/33-shell-pipeline.md)：真实用户shell、页/FD/块请求、等待切换、继续和回收 | [L08](../dev-log/linux/08-comparison.md)相同TCP回显的三种等待路径，待实测 | UART独占，无参数/重定向/作业控制；不发布吞吐排名 |
+| 入口与调用 | [00–K13](../dev-log/core/README.md)：独立ELF、引导合同、串口、字节库 | 普通 C 与原始 `_start`，GDB 核对 47 字节写入。[L01](../dev-log/linux/01-entry.md) | Limine引导；AiriBoot另列 |
+| 异常与内存 | [K14–K17](../dev-log/core/14-exceptions.md)：IDT/TSS、页池、四级表、权限、堆 | 映射、触页后驻留增长、改变权限后的缺页。[L02](../dev-log/linux/02-memory.md) | 低1GiB页池、4KiB页、K38堆按64KiB增长至1MiB；无COW/SMP |
+| 任务与进程 | [K18–K23](../dev-log/core/18-timer.md)：PIT/PIC、独立栈、ring3、int80、ELF、fork/exec/wait | 父子映射、替换映像及继承的 FD 仍共享位置。[L03](../dev-log/linux/03-process.md) | K23 为单执行者静态 ELF、复制 fork；K41 加 x87/SSE2，K52 起共享执行，K63–K64 放宽创建/join；仍无信号 |
+| 文件与流 | [K24](../dev-log/core/24-files.md)、[K28–K29](../dev-log/core/28-pipes.md)：FD/OFD、共享偏移、RAM文件、管道与等待 | 向量读取返回 5、空管道读被信号中断、共享映射可见。本轮直接 I/O 未取得对齐字段。[L04](../dev-log/linux/04-storage.md) | 平坦8文件、24打开对象、4条64字节管道；非完整POSIX |
+| 设备与恢复 | [K25–K27](../dev-log/core/25-block-device.md)：VirtIO DMA、FLUSH、有界超时、CRC提交日志与恢复 | 预分配、同步新文件、替换名字和同步目录的调用顺序。[L04](../dev-log/linux/04-storage.md) | legacy PCI、单在途；K40增加IRQ提示、used收集与PIT后备；QEMU 进程重启保持宿主供电 |
+| 等待与通知 | [K29](../dev-log/core/29-wait-queues.md)：保存请求、阻塞、唤醒、有限条件等待 | 20 项队列与实际 futex 唤醒，LT/ET、TCP 背压与半关闭。[L05](../dev-log/linux/05-threads.md) · [L06](../dev-log/linux/06-epoll.md) | K53 起私有 futex，K54–K56 接互斥、共享 malloc 与 TCB；K62–K68 提供有界 pthread 源码子集，尚无完整条件变量/socket；单 CPU 内核不可抢占 |
+| 提交与完成 | [K30–K32](../dev-log/core/30-block-begin-poll.md)：begin/poll、SQ/CQ、cookie、handle、epoch、退出晚完成 | liburing 送交五项，再按 cookie 取得短读、坏编号与正常完成。[L07](../dev-log/linux/07-uring.md) | 注册缓冲为内核副本 |
+| 完整工作流 | [K33](../dev-log/core/33-shell-pipeline.md)：真实用户shell、页/FD/块请求、等待切换、继续和回收 | 三种等待路径各回显 64 条 256 字节消息。[L08](../dev-log/linux/08-comparison.md) | UART独占，无参数/重定向/作业控制；不发布吞吐排名 |
 
 使用地图时也要继续追到实际接口。例如表中的“用户库”不意味着宿主 libc 已经进入 guest：基础包装只覆盖头文件列出的字节函数和系统调用，错误直接返回负值；K44 另提供显式链接的 errno 与 POSIX 文件子集，仍无 stdio、locale；K48–K55 另提供固定 arena 的自有对象分配和同步，不能据此推导完整 C/POSIX 运行库。内核基础库与用户库分开链接。[用户头文件](../labs/airios/include/airi_libc.h)是当前支持范围，不能据“libc”名称推定完整 C 标准库。
 

@@ -459,7 +459,9 @@ subprocess.run(['scp','-q','-o','BatchMode=yes','-o','ConnectTimeout=10',  # scp
 
 本机运行得到 `[VECTOR_OK] requested=10 returned=5 first=cd second_prefix=efg offset=3`。在 `labs/linux/p4/artifacts/syscalls.log` 对照该次 `preadv` 的偏移 2、两段长度 2 和 8，以及返回值 5。此后的 `read` 被实际送达的 `SIGALRM` 打断，并打印 `[EINTR_OK]`。替换文件时，跟踪依次出现新文件的 `fsync`、`renameat` 和目录的 `fsync`，程序读到 `open_old=old path_new=new`。
 
-本轮程序在 `/tmp` 的临时文件系统成功预分配 2 MiB。它能打开带 `O_DIRECT` 的文件，但查询未取得对齐字段，因此跳过实际直接读写，结果为 `direct_verified=false`。如果遇到编译或运行失败，先看 `artifacts/environment.txt` 里的工具和文件系统，再看 `io.log` 的退出位置；`result.json` 会保留本轮初始的 `passed:false`。整个实验在主机持续运行的条件下完成。
+本轮程序在 `/tmp` 的 tmpfs 成功预分配 2 MiB。它能打开带 `O_DIRECT` 的文件，查询没有取得对齐字段，于是继续完成其余实验，结果为 `direct_verified=false`。在独立挂载命名空间将临时目录放到 Btrfs 后，得到同样的跳过结果。
+
+在另一份隔离目录用 ext4 重跑时，`statx()` 返回了对齐字段。第一次 `pwrite()` 以对齐地址向偏移 0 写入 512 字节并返回 512，第二次故意将地址移开一字节，调用返回 `EIO`。当前演示只将 `EINVAL` 视为预期的未对齐拒绝，因此这次在 `misaligned O_DIRECT pwrite` 退出，`result.json` 保留 `passed:false`，后续的直接 I/O 同步和名称替换也没有运行。遇到这类差异时，先看 `artifacts/environment.txt` 的文件系统和工具，再在 `syscalls.log` 找两次真实写入的参数和返回值。整个实验在主机持续运行的条件下完成。
 
 在非 Linux 开发机上，可以用 `./airios linux-lab --phase p4` 把同一实验发给配置好的个人 Linux 主机，结果保存在 `artifacts/linux-p4`。若脚本报告 SSH 连接失败，先查看其中的 `connection.log`；这次本机复核直接执行了实验，未重新运行 SSH 传输。
 
