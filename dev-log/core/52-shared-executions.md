@@ -1,8 +1,8 @@
 # K52 · 在同一进程里调度多个共享资源的执行者
 
-从 K51 继续。线程池中的两个工作函数需要访问同一份请求数据和FD，又要各自保留栈、局部错误和CPU继续点。fork会复制用户页，不能直接承担这项工作。这里提供自有的create/join接口：主执行者创建两个工作者，它们共享用户地址空间、FD表和异步资源，但使用各自的用户栈、内核陷入栈、TLS、FS和FPU保存页。
+K50 已经把一次等待和继续执行的现场放进独立描述。现在在 `sh>` 输入 `threads`，让一个进程打开 `/seed`，再让两个工作函数分别用同一个编号读一个字节。一位读到 `a`、另一位读到 `b`，谁先运行由调度决定；主执行者随后读到 `c`。其中一位还打开另一个 FD，主执行者也得能用这个新编号读取。fork 虽能共享已经打开的对象，却会复制 FD 表，子创建的新编号不会出现在父的表里。
 
-threads命令先让两个工作者读同一个打开文件，再跨真实PIT抢占修改不同本地值，主执行者join取得64位结果。随后覆盖八槽容量、重复创建、管道等待、跨进程TID拒绝、工作者触发整个进程退出与用户缺页。当前接口有明确范围：只有主执行者管理工作者，全系统最多八条额外执行链；没有pthread、detach、取消、TLS析构或主执行者独立退出。
+本章给同一个进程增加两条独立执行链。它们借用同一份用户页、FD 表和异步资源，同时拥有各自的栈、本地值和寄存器。主执行者通过 `airi_thread_join()` 按工作 TID 收回 64 位结果。先跟着 `/seed` 看这次共享和分离，再分别验证工作槽耗尽、管道等待，以及某一执行者故障时整组资源由谁收回。
 
 <a id="thread-resource-owner"></a>
 ## 一个进程持有资源，多条执行链借它运行
@@ -1918,6 +1918,12 @@ int main(void) { // 主执行者负责创建和收拢，不在库中伪造pthrea
         if (airi_release(pages[used], lengths[used])) // 先恢复用户页预算，再真正创建工作者。
             return 74; // 不继续忽略映射归属错误。
     }
+```
+
+**在同一个 `main()` 里准备共享资源并创建两位工作者。** 刚才故意让创建工作者失败以后，补回的八页已经全部归还。现在 `shared_fd` 对应同一个 `/seed` 打开对象，`shared_handle` 指向同一进程里初值为 `Q` 的注册缓冲。传给两个工作函数的 `jobs[0]` 和 `jobs[1]` 在主执行者栈上，由主一直保留到两次 join 结束。浮点控制值此时由主设好，两个新执行者应从这份入场状态开始。
+
+<!-- append: labs/airios/threads-probe.c -->
+```c
     void *guard_page = airi_alloc(4096); // 后续工作期间的释放应明确返回忙。
     long fd = airi_open("/seed", AIRI_READ), handle = airi_io_alloc(); // 文件和注册buffer都由进程共享。
     if (!guard_page || fd < 0 || handle < 0 || airi_io_put((uint64_t)handle, "Q", 1)) // 真实资源完整准备后才发布输入。
@@ -1937,6 +1943,12 @@ int main(void) { // 主执行者负责创建和收拢，不在库中伪造pthrea
         __asm__ volatile("ldmxcsr %0; fldcw %1" : : "m"(saved_mxcsr), "m"(saved_control)); // 失败不把修改后的环境带回_start。
         return 77; // 旧进程内存和两个工作者保持。
     }
+```
+
+**追加发布输入、等待结果与共享资源收尾。** `gate` 由主用 release 写入，两个工作函数用 acquire 观察后才继续使用输入。主等待两个真实 TID，按各自参数索引取出不同的 64 位结果。主再读原来的 FD 应得到 `c`，用工作者新建的 FD 从头读则应得到 `a`。注册缓冲经过工作者写入后变成 `T`，三个执行者使用的是同一个进程资源。
+
+<!-- append: labs/airios/threads-probe.c -->
+```c
     atomic_store_explicit(&gate, 1, memory_order_release); // 发布共享输入，允许两个工作函数进入计算阶段。
     long result = 0; // 内核检查完整8字节用户输出。
     if (airi_thread_join(first, &result) || result != 0x1234567800000000l || airi_thread_join(second, &result) || result != 0x1234567800000001l || airi_thread_join(first, NULL) != -3) { // 真阻塞、64位结果与一次收取均实际观察。
@@ -2111,7 +2123,7 @@ airi_ctls_tail_elf_start: /* 普通BSS小于tbss的最小程序。 */
 <a id="thread-observe"></a>
 ## 观察真实 TID、阻塞和故障以后再继续 shell
 
-shell_test在heap结束以后连续运行两次threads，每次按该命令的进程PID收集35个互不重复的工作tid：两计算、八容量、二十四复用、一个管道。前两个返回记录必须各有至少两个真实user_ticks，并实际出现join与工作管道的阻塞。子进程的两个工作者不混进本组计数，整条命令最后必须退出0。
+主机的 `shell_test.py` 在 `heap` 结束后连续输入两次 `threads`。一次实测中，主程序 PID 61 的前两位工作者是 TID 62 和 63，两次 join 都先登记再取得结果。它们各自的退出行报告 10 和 12 个 `user_ticks`。继续按同一个进程 PID 查该命令区间，共有 35 个不同的工作 TID，包括两次共享计算、八个容量位置、二十四次复用和一名管道读者。随后另建子进程触发退出 77 与页故障，其内部 TID 属于那些子进程。
 
 在heap之后连续运行两次threads，按本次PID收集工作TID、真实tick及join/管道等待记录。
 
