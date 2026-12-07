@@ -2,7 +2,7 @@
 
 <a id="boot-medium"></a>
 
-上一章已经链接出完整内核文件。现在要把它送进第 02 章建立的启动路径：主机制作介质，QEMU 将介质接到虚拟 PC，OVMF 启动 Limine，Limine 再装载这份内核。最终由 `_start → C → UART` 的实际输出确认各次交接已经发生。
+上一章用 `llvm-readelf` 看到了 `build/normal/airios.elf` 的入口地址。现在要让虚拟电脑从这个地址开始运行，并在终端看到内核发来的第一行文字。先将 ELF 放进一张可启动的虚拟光盘，再将光盘接到 QEMU。启动后，OVMF 先运行 Limine，Limine 再按光盘上的配置找到 ELF。内核发出的 `[AIRI_LESSON_READY] _start -> C -> UART` 会由 QEMU 写到主机日志。
 
 介质采用 ISO 光盘映像，它是主机上的一个文件，保存虚拟光盘的目录、文件内容和启动信息。QEMU 把它接成 guest 的光盘后，固件和引导器读取的是这个介质。打包脚本会把主机的 `build/normal/airios.elf` 复制到介质内 `/boot/airios.elf`，后面的配置使用介质内路径。
 
@@ -37,22 +37,18 @@ serial: yes
 
 ## 主机先组织目录树，制镜像工具再写入启动信息
 
-Make执行 `python3 scripts/image.py normal` 时，sys.argv[1]给出normal，out就指向工程的build/normal，staging再指向其中的iso目录。这个iso目录还是主机上的普通目录树；脚本先删除它的旧版本，再只放入本轮选定文件，其他profile的目录不受影响。
+等我们运行 `make_command(target='all')`，Make 会先按上一章的规则构建 ELF，再执行 `python3 scripts/image.py normal`。`sys.argv[1]` 是 `normal`，所以 `out` 为学习目录下的 `build/normal`，`staging` 为其中的 `iso/`。这时目录还在主机磁盘上，脚本会重新建立这棵用来制盘的目录树。上一次写出的 `airios.elf` 与即将生成的 `airios.iso` 都在它外面。
 
-四次copyfile把材料放到各自的位置：
+四次 `shutil.copyfile()` 逐一安排光盘内容。表中的目标路径都从主机暂存目录 `build/normal/iso/` 开始计算。制盘后，同样的相对路径就能从光盘根目录下找到。
 
 | 主机输入 | staging内的位置 | 后续用途 |
 | --- | --- | --- |
-| out下的airios.elf | boot/airios.elf | Limine按配置装载的内核 |
-| config/boot/limine.conf | limine.conf | 运行中的Limine读取配置 |
-| 已展开的BOOTX64.EFI | EFI/BOOT/BOOTX64.EFI | 外层ISO保存的EFI文件 |
-| 已展开的limine-uefi-cd.bin | boot/limine/limine-uefi-cd.bin | 内含FAT与EFI程序，登记为本次光盘启动映像 |
+| `build/normal/airios.elf` | `boot/airios.elf` | Limine 按配置装载的内核 |
+| `config/boot/limine.conf` | `limine.conf` | 运行中的 Limine 读取配置 |
+| `third_party/limine/BOOTX64.EFI` | `EFI/BOOT/BOOTX64.EFI` | 外层 ISO 保存的 EFI 文件 |
+| `third_party/limine/limine-uefi-cd.bin` | `boot/limine/limine-uefi-cd.bin` | 内含 FAT 与 EFI 程序，登记为本次光盘启动映像 |
 
-复制结束时，`staging` 仍是主机目录，bin 内部的 FAT 则保持外部材料的原字节。xorriso 随后消费整个目录树，以 mkisofs 参数风格写出 `airios.iso`；`--efi-boot` 指向目录中的 bin，将它登记为 UEFI 启动映像。这样，介质上的启动信息、Limine 配置和内核文件才共同具备下一次装载所需的位置关系。
-
-所有路径仍各占argv的一项。脚本打印Image时，完成的是主机磁盘上的镜像文件，尚未启动QEMU或执行内核。
-
-**新建 `scripts/image.py`：**
+**新建 `scripts/image.py`，先建立目录和复制文件。**
 
 <a id="code-scripts-image-py-1"></a>
 
@@ -75,6 +71,16 @@ shutil.copyfile(ROOT/'config/boot/limine.conf',staging/'limine.conf')  # 把内�
 shutil.copyfile(ROOT/'third_party/limine/BOOTX64.EFI',staging/'EFI/BOOT/BOOTX64.EFI')  # 在外层 ISO 保留同名 EFI 文件；本次光盘入口由登记的 bin 提供
 shutil.copyfile(ROOT/'third_party/limine/limine-uefi-cd.bin',  # 选择已校验的 UEFI 光盘启动映像作为复制来源
                 staging/'boot/limine/limine-uefi-cd.bin')  # 将光盘启动映像放进 xorriso 稍后登记的介质路径
+```
+
+### 将整棵目录写成可启动的光盘文件
+
+复制完成后，`build/normal/iso/boot/airios.elf` 已经在主机上，但 QEMU 要接入的是一份光盘映像。下面启动 `xorriso`，把暂存目录作为输入，把 `build/normal/airios.iso` 作为 `-o` 的输出。特别注意 `--efi-boot` 的下一项是相对于暂存目录的路径 `boot/limine/limine-uefi-cd.bin`。制盘时将这份 FAT 映像登记为 UEFI 启动项，开机后 OVMF 才能从光盘的启动目录记录找到它。
+
+**继续追加制盘命令和输出路径，完成 `scripts/image.py`。**
+
+<!-- append: scripts/image.py -->
+```python
 subprocess.run([tool('xorriso','xorriso'),'-as','mkisofs','-R','-r','-J',  # 选择 xorriso，使用 mkisofs 参数风格与目录命名扩展建立 ISO
     '--efi-boot','boot/limine/limine-uefi-cd.bin','-efi-boot-part',  # 把这份映像登记为 UEFI 启动项，同时提供 EFI 启动分区形式
     '--efi-boot-image','--protective-msdos-label',str(staging),  # 登记启动映像及保护标签，最后传入待打包目录树
@@ -123,13 +129,13 @@ command = [tool('qemu-system-x86_64', 'qemu'), '-machine', 'q35', '-accel', 'tcg
            '-serial', f'file:{serial}']  # 将 COM1 输出连接到此轮主机日志文件，列表到此闭合
 ```
 
-现在command已经指定本次ISO、只读固件和新的vars副本，serial也定位到刚清空的日志路径。下面才让Popen启动QEMU，它立即交回进程对象，Python随后可以一边保留这次运行，一边读取它接出的串口文件。
+### 等待串口送完完整的一行
 
-deadline用单调时间monotonic设为90秒以后，不随墙上时钟校准倒退。每0.1秒读取一次serial.log，文件尚未出现时先取空串；已经读到的文字也可能只有半行。splitlines保留行尾，只有一行以标记开头且换行已到，才打印本轮输出并break。删旧文件排除了旧成功，完整行条件排除了尚未发完的记录。
+`command` 已经指向本轮光盘、只读固件和变量副本，旧的 `serial.log` 也已经删去。调用 `subprocess.Popen()` 后，`process` 是这次主机 QEMU 进程，Python 不必等它退出就能继续。QEMU 的标准输出和标准错误都写进 `qemu.log`；上一段 `-serial file:...` 指定的 `serial.log` 则会收到虚拟串口送出的字节。
 
-等待还检查这一个process。poll返回None表示QEMU仍在运行，整数则是它已退出的状态；未收到标记就退出，立即报告失败。while未通过break离开时，else报告截止超时。无论哪条结果，finally都先terminate、wait五秒，仍不结束才kill并wait。guest中的hlt只暂停虚拟CPU，不会替Python回收主机进程。
+循环每隔 0.1 秒打开 `serial.log` 读一次。假如这次读到了 `[AIRI_LESSON_READY] _start -> C`，代码仍会等待，因为一行末尾的换行还没到。等完整行出现，`splitlines(keepends=True)` 给出的这一项既有标记前缀也以换行结束，脚本才打印串口内容并跳出循环。等待期间，`process.poll()` 若返回整数，说明 QEMU 已退出；进程仍在、但达到 90 秒的单调时钟截止点时，则从循环的 `else` 报告超时。
 
-**继续追加启动、等待与回收，闭合本轮观察：**
+**继续追加启动和等待。下一段马上接上 `finally`，两段都写完再运行。**
 
 <!-- append: scripts/first_boot.py -->
 ```python
@@ -148,6 +154,16 @@ with (work / 'qemu.log').open('w') as errors:  # 打开 QEMU 自身诊断文件�
             time.sleep(0.1)  # 两次读日志之间暂停 0.1 秒，避免主机持续忙等
         else:  # while 未通过成功标记执行 break，说明等到截止时间仍无完整标记
             raise RuntimeError('Boot timed out after 90 seconds')  # while 无 break 地到达截止点，报告本轮等待超时
+```
+
+### 读到标记或报告失败后，结束本次虚拟机
+
+内核打印标记后会执行 `hlt`，它暂停的是虚拟 CPU。主机上的 QEMU 进程仍持有光盘和日志，Python 还需要结束它。下面的 `finally` 与上面的 `try` 对齐，无论等待循环打印成功输出还是抛出异常，都会执行这里。从 `terminate()` 发出终止请求，到 `wait()` 收到进程退出状态，才算办完本次运行所用进程的清理。
+
+**追加清理路径，完成 `scripts/first_boot.py`。**
+
+<!-- append: scripts/first_boot.py -->
+```python
     finally:  # 无论取得标记还是异常，都进入 QEMU 清理路径
         process.terminate()  # 先请求主机 QEMU 进程正常终止，guest 的 hlt 不会代替这个动作
         try:  # 先尝试带五秒上限的等待，超时才进入 kill 路径
@@ -175,6 +191,8 @@ python3 scripts/first_boot.py  # 启动本轮虚拟机并等待完整串口标�
 SH
 ```
 
-应收到 `[AIRI_LESSON_READY] _start -> C -> UART`。它位于 C 入口的成功分支，说明本次已装入载荷、建立栈、进入 C 并通过 UART 送出记录，而不是仅仅成功生成了 ISO。
+先观察 `Image:` 所打印的 `build/normal/airios.iso`，然后等 `[AIRI_LESSON_READY] _start -> C -> UART`。前一行来自主机制盘脚本。后一行由写在 `kernel/boot/limine.c` 的 C 入口发出，经串口出现在 `build/first-boot/serial.log`。看到后一行，说明这次已经从光盘装入 ELF、换到内核的栈、进入 C 并写出了完整记录。
 
-90 秒未有完整标记，或 QEMU 提前退出，脚本都失败并结束进程。查看 `build/first-boot/qemu.log` 与 serial.log，可区分主机虚拟机错误和 guest 已发送的内容。入口已能报告状态，下一章才把真实引导内存响应交给它。
+如果制盘时报告 `AIRI_XORRISO must name an executable file`，先检查这次 shell 的工具覆盖值，修正路径或执行 `unset AIRI_XORRISO` 恢复查找后，再运行整段命令。此时还没有启动本轮 QEMU。若已经出现 `Image:`，随后等待时报错，才去看 `build/first-boot/qemu.log` 中的 QEMU 诊断和 `serial.log` 中固件、引导器或内核实际已写出的文字。
+
+当前入口能报告自己已经开始执行。下一章从运行中的 Limine 取得真实的内存地图，让内核在停机前回答这台虚拟机上哪些物理内存可以分配。

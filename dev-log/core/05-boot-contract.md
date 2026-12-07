@@ -44,7 +44,11 @@ Limine 按引导协议提供内存地图，每条记录保存物理起点、长�
 
 显示与必需地图分别判断。本章夹具没有显示设备，framebuffer各字段都为零，地图基线仍有效；串口能报告地图，绘图消费者则不会接受这份全零显示描述。主机观察只检查这些整数，不访问它们描述的高地址或像素。
 
-**新建 `include/airi/boot.h`：**
+### 用一项记录描述一段物理内存
+
+先写 `struct airi_memory_region` 和它用到的用途编号。以后给第二项填入 `base = 0x2000`、`length = 0x4000`、`kind = AIRI_MEMORY_USABLE`，这项记录就足以让验证函数算出右端，让统计函数识别这段 RAM 的用途。
+
+**新建 `include/airi/boot.h`。头文件保护暂时留着，等写完本节的最后一段时再闭合。**
 
 <a id="code-include-airi-boot-h-1"></a>
 
@@ -75,6 +79,16 @@ struct airi_memory_region {  // 一项只描述一段区域，不包含该区域
     uint32_t kind;      // 保存上面枚举的用途值，决定统计或保留方式
     uint32_t reserved;  // 为固定布局预留的位置，当前保持零
 };
+```
+
+### 把可选显示描述和地图装入同一份启动数据
+
+上一段的区域记录也能将某个物理范围标记为 `AIRI_MEMORY_FRAMEBUFFER`。以后要在这个范围内写出一行像素，还得知道虚拟地址、每行的宽度和字节间距。下面用独立的 `struct airi_framebuffer` 保存这些值，稍后将它作为一个字段放入总结构。
+
+**先追加显示描述。**
+
+<!-- append: include/airi/boot.h -->
+```c
 struct airi_framebuffer {  // 描述像素内存的地址、行距和颜色布局，像素本身仍在别处
     uint64_t virtual_address;  /* Mapped writable address, NOT a physical address. */  // 已映射可写的虚拟地址，绘图代码转成指针后使用
     uint64_t physical_address;      // 对应物理起点，仅作描述，不能据此直接写像素
@@ -82,6 +96,14 @@ struct airi_framebuffer {  // 描述像素内存的地址、行距和颜色布�
     uint16_t bpp;  // 每像素位数，本实现接受 24 或 32
     uint8_t red_size, red_shift, green_size, green_shift, blue_size, blue_shift;  // 各色通道的位宽与低位起点，例如红色八位从第 16 位开始
 };
+```
+
+`AiriBootInfo` 同时包含刚写的 `framebuffer` 和 `regions`。主机观察程序将 `region_count` 设为 2，把两个描述值写到 `regions[0]` 与 `regions[1]`。稍后第 08 章的适配代码也会填写这个数组。经过 `airi_boot_validate()` 检查后，内核主函数能从同一个对象读取名称和地图。
+
+**追加总结构和函数声明，完成头文件。**
+
+<!-- append: include/airi/boot.h -->
+```c
 /* 固定字段描述由内核持有，地图元数据不借用固件指针。
  * 引导器范围当前继续保留，直到后续明确回收；设备映射不能视为可用 RAM。 */
 typedef struct AiriBootInfo {  // 为整份固定字段交接结构同时定义 AiriBootInfo 类型别名
@@ -115,7 +137,11 @@ _Noreturn void airi_kernel_main(const AiriBootInfo *info);  // 内核主函数�
 
 这些字段和区间检查通过后，验证器内部调用 `airi_memory_bytes` 汇总 usable。此时条目数与各区间已经成立，可以安全遍历并求和；usable 非零才满足最后一个条件，返回 NULL。于是本次两项描述可以进入后续查询。验证过程中已经用过一次统计函数，外部日志和控制台则要等整份验证成功后才使用地图；地址实际可访问的依据仍是启动环境和页表。
 
-**新建 `kernel/boot/info.c`。** 先写头文件引用，再写必需数据的验证。
+### 先确定能按当前布局读取地图
+
+例如把合法输入的 `version` 从 1 改成 2 时，函数应该在读 `regions` 之前直接返回 `"boot ABI mismatch"`。`sizeof(*info)` 取得结构类型的字节数，比较的是写入者记录的整个对象大小。通过格式检查后，再确认后面会用到的数组边界、引导器名称和内核地址。此时还没有开始按条目检查地图。
+
+**新建 `kernel/boot/info.c`，先写验证函数的开头。**
 
 <a id="code-kernel-boot-info-c-2"></a>
 
@@ -144,6 +170,16 @@ const char *airi_boot_validate(const AiriBootInfo *info) {  // 检查内核依�
     if (!info->kernel_size || info->kernel_physical_base > UINT64_MAX - info->kernel_size ||  // 内核跨度非零，物理起点加跨度也必须不回绕
         info->kernel_virtual_base > UINT64_MAX - info->kernel_size)  // 同样检查链接虚拟起点加跨度不超地址整数上限
         return "kernel address range is invalid";  // 拒绝缺失或计算溢出的内核范围
+```
+
+### 逐项验证范围，再汇总可用 RAM
+
+进入循环时，本次 `region_count` 为 2。第一项通过长度和用途检查后，将其右端 `0x2000` 留在 `previous_end`。第二项若从 `0x1800` 开始，便会在 `r->base < previous_end` 处被拒绝；若恢复为 `0x2000`，相邻的两项都可以保留。最后 `airi_memory_bytes()` 沿已经检查过的地图统计可用范围。本例得到 16384 字节，符合验证器至少有一段可用 RAM 的条件，函数返回 `NULL`。
+
+**在同一个函数中追加地图循环与返回，闭合函数。**
+
+<!-- append: kernel/boot/info.c -->
+```c
     uint64_t previous_end = 0;  // 保存已检查区域的半开右端，供下一项比较
     for (uint32_t i = 0; i < info->region_count; ++i) {  // 只检查本次有效地图项，不把未使用槽位算进去
         const struct airi_memory_region *r = &info->regions[i];  // 取当前条目地址供只读检查，不复制整段内存
@@ -189,7 +225,7 @@ const char *airi_memory_name(uint32_t kind) {  // 把枚举用途转成日志固
 
 ## 主机程序让同一份输入依次经过四种状态
 
-实现就绪后，主机观察程序负责构造 `info` 并显示验证结果，`kernel/boot/info.c` 负责验证与统计。稍后将两份 C 文件链接成同一个 Mac 程序：观察入口可借主机 `printf/puts/strcmp`，验证实现仍是之后进入内核的同一份代码。
+实现就绪后，主机观察程序负责构造 `info` 并显示验证结果，`kernel/boot/info.c` 负责验证与统计。稍后将两份 C 文件链接成同一个主机程序。`printf()` 和 `puts()` 由主机 C 库提供，`airi_boot_validate()` 则是刚写好的实现，第 08 章也会把它编入内核。
 
 静态 `info` 在整个观察进程期间存在。`(AiriBootInfo){.magic=..., ...}` 是 C 复合字面量，在表达式中创建结构值；指定成员初始化选择字段，省略字段置零，随后整值赋给 info。这里设置了两项有效地图，其他槽位以及可选显示描述仍为零。
 
@@ -197,7 +233,9 @@ const char *airi_memory_name(uint32_t kind) {  // 把枚举用途转成日志固
 
 观察先运行合法基线，再只改变版本得到 `boot ABI mismatch`。恢复版本后把第二段起点改到第一段内部，得到重叠错误；恢复起点，再把长度设零，得到空范围错误。前一次条件若未恢复，会遮住下一次检查，因此每次只让当前错误成为首次拒绝原因。
 
-**新建 `labs/host/boot/boot_info_probe.c`：**
+### 写一个显示本次验证结果的函数
+
+**新建 `labs/host/boot/boot_info_probe.c`，先写 `expect()`。四次调用都传入同一个静态对象的地址。**
 
 <a id="code-labs-host-boot-boot-info-probe-c-1"></a>
 
@@ -213,6 +251,16 @@ static int expect(const char *name, const char *wanted) {  // 验证当前 info�
     printf("%s: %s\n", name, error ? error : "valid");  // 按 error 是否非空显示具体错误或 valid
     return wanted ? (!error || strcmp(error, wanted)) : error != NULL;  // 有期望错误时必须实际得到同一文字；期望成功时必须返回 NULL
 }
+```
+
+### 建立基线，再逐次替换有问题的值
+
+下面进入主机程序的 `main()`。先填入名称 `"host probe"` 和两项正常地图，再调用 `expect("baseline", NULL)`。这个调用让刚写的 `expect()` 在终端打印 `baseline: valid`，然后返回 0，`main()` 才继续改变版本。
+
+**追加 `main()` 的开头，写到第一轮验证为止。**
+
+<!-- append: labs/host/boot/boot_info_probe.c -->
+```c
 int main(void) {  // 主机 C 运行时调用此入口，返回值成为观察进程退出状态
     info = (AiriBootInfo){.magic = AIRI_BOOT_MAGIC,  // 复合字面量构造新结构值，指定成员之外的字段都初始化为零
                           .version = AIRI_BOOT_VERSION,  // 使用本接口当前版本，作为合法基线
@@ -229,6 +277,14 @@ int main(void) {  // 主机 C 运行时调用此入口，返回值成为观察�
         (struct airi_memory_region){.base = 0x2000, .length = 0x4000, .kind = AIRI_MEMORY_USABLE};  // 第二段为 [0x2000,0x6000)，与前段相邻并提供可用 RAM
     if (expect("baseline", NULL))  // 合法基线必须返回无错误；返回非零说明观察不符
         return 1;  // 本轮实际结果与期望不符，以非零状态结束主机观察
+```
+
+下面三次仍走同一个验证函数。第二轮先改版本。第三轮把版本恢复为 1，再把第二段的起点移到第一段内部。第四轮恢复相邻的起点，把第二段长度改为零。这样看见 `empty range` 的输出时，就能对上长度分支，前两项故障已经恢复。任何一轮和预期不符，当前的 `return 1` 都会结束主机程序。
+
+**继续在 `main()` 内追加三轮故障输入和最后的返回，完成文件。**
+
+<!-- append: labs/host/boot/boot_info_probe.c -->
+```c
     info.version++;  // 只改版本一个条件，制造接口版本不匹配
     if (expect("wrong version", "boot ABI mismatch"))  // 必须得到版本不匹配错误，否则观察失败
         return 1;  // 本轮实际结果与期望不符，以非零状态结束主机观察

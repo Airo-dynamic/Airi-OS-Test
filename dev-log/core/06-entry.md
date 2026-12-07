@@ -1,6 +1,6 @@
 # 06 · 让引导器进入自己的 C 代码，并发出第一行文字
 
-前面的观察入口由 Mac 运行时调用 main，再借 printf 显示结果。现在让自己的程序进入虚拟电脑：Limine 装入内核文件，从约定的入口 `_start` 开始执行；入口汇编准备自己的栈，再调用 C；C 初始化串口，发送 `[AIRI_LESSON_READY] _start -> C -> UART`，最后停机。
+上一章在主机终端运行 `build/probe`，由主机的 C 运行时调用 `main()`，再由 `printf()` 打出地图验证结果。现在为虚拟电脑编写另一份程序。我们要让它开机后输出 `[AIRI_LESSON_READY] _start -> C -> UART`。这次由 Limine 装入内核，内核自己准备栈，也自己向模拟串口交出这行文字的每个字节。
 
 这份内核文件采用 ELF 格式。它既保存机器码和数据，也保存入口地址、哪些文件字节应装入哪些内存位置等信息。编译和链接在主机上产生这份文件，Limine 稍后读取它并安排内存。本章先把完整文件构建出来，第 07 章再启动机器观察其中的指令实际执行。
 
@@ -102,7 +102,7 @@ void airi_serial_init(void) {  // 按固定 COM1 基址依次配置中断、速�
 
 <a id="polling"></a>
 
-初始化返回时，速率与收发格式已经设置，DLAB也已清零。现在写0x3f8才表示交出数据字节，putchar_serial可以继续发送A：反复读0x3fd，与0x20按位与，非零时才把65写到0x3f8。这个轮询由CPU主动检查状态，设备还没有通过中断触发处理。状态就绪只保证可以再交一个字节，不保证主机终端已显示。
+初始化返回时，速率与收发格式已经设置，`DLAB` 也已清零。沿标记中的第一个字母 `A` 看发送步骤。`putchar_serial('A')` 先通过 `in8(0x3fd)` 读串口状态寄存器。用 `& 0x20` 保留第 5 位，为 0 就再读一次。为 1 时，`out8(0x3f8, (uint8_t)c)` 把 `A` 对应的字节值 `0x41` 写进 COM1 的数据寄存器，随后由 QEMU 模拟的串口传给主机端。
 
 循环最多一百万次，限制的是尝试数量而非毫秒。pause是忙等提示，不交出任务；耗尽后当前字符丢弃，接口没有向上报告错误。具体寄存器含义见 [UART 数据手册](https://www.ti.com/lit/ds/symlink/tl16c550c.pdf)。
 
@@ -354,7 +354,11 @@ CRT 是普通应用 main 前后的启动退出代码；red zone 是 System V 用
 
 已有 Make 条件为后续 missing-memory、no-framebuffer、edit-experiment 保留宏，分别模拟缺必需地图、略过可选显示、改变展示文字。normal 不选这些分支，面板标题宏也暂时没有消费者。当前只构建已经闭合的入口。
 
-**新建 `Makefile`：**
+### 从本次内核目标得到对象路径和编译选项
+
+后面的运行命令使用 `make_command(target='kernel')`。第 01 章已给这个调用安排默认配置 `PROFILE=normal`，因此这里的 `OUT := build/$(PROFILE)` 展开为 `build/normal`。在 `$(patsubst %.c,$(OUT)/%.o,$(SOURCES))` 中，以 `kernel/lib/base.c` 这一项为例，第一个模式 `%.c` 留下词干 `kernel/lib/base`，第二个模式将词干放进 `build/normal/%.o`。这时 Make 只计算得到了文件名，随后还要有规则说明怎样从 C 写出这个对象。
+
+**在学习目录根目录新建 `Makefile`，先定义工具、输入文件、产物目录和选项。**
 
 <a id="code-makefile-1"></a>
 
@@ -382,6 +386,16 @@ CFLAGS := --target=x86_64-unknown-none-elf -std=c11 -O2 -g -Wall -Wextra -Werror
           -mno-red-zone -mgeneral-regs-only -mcmodel=kernel -MMD -MP
 # 为预处理器指定自有头和锁定协议头的搜索路径
 CPPFLAGS := -Iinclude -Ithird_party
+```
+
+### 构建配置怎样改变传给预处理器的值
+
+接着根据 `PROFILE` 增加选项。当前的 `normal` 会越过下面三个条件，`CPPFLAGS` 保留刚写好的两个头文件目录。到了第 08 章，`missing-memory` 会进入第二个条件，将 `-DAIRI_TEST_NO_MEMMAP` 加到参数中。Clang 编译 `kernel/boot/limine.c` 时就能选中同名宏控制的代码，让这次启动走缺少地图的分支。各配置的产物位于不同的 `OUT` 目录，所以故障版的对象也会留在自己的目录里。
+
+**继续追加配置条件。条件下的变量赋值顶格写。**
+
+<!-- append: Makefile -->
+```makefile
 ifeq ($(PROFILE),no-framebuffer) # 当 profile 名称是 no-framebuffer 时加入缺画布故障宏
 # 在预处理阶段定义故障宏，让适配层略过可选图形响应
 CPPFLAGS += -DAIRI_TEST_NO_FRAMEBUFFER
@@ -396,6 +410,16 @@ CPPFLAGS += -DAIRI_PANEL_TITLE='"LOCAL / MAINTENANCE CONSOLE"' \
             -DAIRI_DEMO_MESSAGE='"I changed the output and rebooted"'
 endif # 结束当前 Make 条件范围，下面规则恢复对全部 profile 生效
 
+```
+
+### 为一个 C 或汇编输入建立对应的对象
+
+执行 `kernel` 目标时，Make 先找到它依赖的 `build/normal/airios.elf`，再从 ELF 的依赖列表找到刚才算出的 `build/normal/kernel/lib/base.o`。当前还没有这个对象，下面的 C 模式规则就会匹配。规则内的 `$<` 是输入文件 `kernel/lib/base.c`，`$@` 是要写出的对象。先用 `$(dir $@)` 得到目录并建立它，接着运行 Clang。这里的 `-c` 让 Clang 只生成这一个对象。入口汇编 `entry.S` 则由紧接着的第二条模式规则编译。
+
+**继续追加动作声明和两条编译规则。每条配方的命令行以 Tab 开头。**
+
+<!-- append: Makefile -->
+```makefile
 .PHONY: all kernel image host-test clean # 这些名字表示动作而非同名文件，避免同名文件使动作被误判已完成
 all: image # 默认目标先取得 image，也就需要完成其 ELF 前置依赖
 kernel: $(OUT)/airios.elf # 请求 kernel 动作时只生成本 profile 的 ELF
@@ -405,6 +429,16 @@ $(OUT)/%.o: %.c # 模式规则将任意匹配的 C 源文件编译为同路径�
 $(OUT)/%.o: %.S # 预处理汇编使用同一对象目录和编译驱动
 	@mkdir -p $(dir $@) # 自动变量 $@ 是对象路径，dir 取父目录；@ 隐藏命令回显
 	$(CC) $(CPPFLAGS) $(CFLAGS) -c $< -o $@ # $< 为第一个依赖源码，-c 只编译，-o 指定对象目标
+```
+
+### 把对象交给 LLD，得到下一章需要的 ELF
+
+两个模式规则生成了链接所需的对象后，`$(OUT)/airios.elf` 的配方才会运行。此时 `$@` 已经换成 `build/normal/airios.elf`，`-T kernel/linker.ld` 将刚写过的节、装载地址和入口交给 LLD。链接完成后，命令 `make kernel` 就可以返回。这个文件也列在 `image` 的依赖中，第 07 章补齐制盘脚本以后，才运行那个目标。
+
+**最后追加链接与制盘规则，以及头文件的依赖记录。**
+
+<!-- append: Makefile -->
+```makefile
 $(OUT)/airios.elf: $(OBJECTS) kernel/linker.ld # 全部对象和链接脚本变化都会使 ELF 需要重新生成
 	# 按 x86-64 ELF 静态链接，不加入宿主启动库；最大页大小采用 4096 字节。
 	# 续行再禁用可执行栈，使用当前链接脚本，把全部对象写成此目标 ELF。
@@ -438,6 +472,8 @@ PY
 SH
 ```
 
-应看到 ELF64、x86-64、EXEC、高地址入口和对应装载段，nm 未解决列表为空。这证明生成与链接已经闭合，没有证明虚拟 CPU 实际运行过它。
+先在 `llvm-readelf` 输出的文件头里找 `ELF64`、`X86-64`、`EXEC` 和入口地址，再到 `Program Headers` 看包含该地址的 `LOAD` 段。入口应在具备执行权限的那一段。最后的 `llvm-nm -u` 由 Python 捕获，未解决符号列表为空时，终端不会再多出一行。
+
+若编译 `kernel/boot/limine.c` 时出现 `limine.h file not found`，先确认第 02 章确实在这个学习目录生成了 `third_party/limine.h`，再检查使用的 `Makefile` 中是否有 `-Ithird_party`。若最后报找不到 `llvm-readelf`，先看 `build/normal/airios.elf` 是否已经生成。读取 ELF 的工具是在链接以后才由第二段 Python 代码查找的。
 
 这份文件是 Limine 将装载的内核载荷，不能作为普通 Mac 程序在当前终端执行。下一章把它与引导程序、配置组合成启动介质，第一次沿 `_start → C → UART` 取得运行结果。

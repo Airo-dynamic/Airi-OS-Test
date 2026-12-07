@@ -1,6 +1,8 @@
 # 08 · 将真实引导响应复制到自己的接口
 
-第 07 章已让 Limine 装入内核，经 `_start` 进入 C 并输出串口标记。第 05 章又有验证 AiriBootInfo 的函数，但它在 Mac 上检查的是两项构造数据。现在把两端接起来：从本次启动取得地图、映射与内核位置，由适配层转换成自己的结构，再交主函数验证与打印。
+第 07 章启动后，终端已经能显示内核发来的第一行文字。现在希望沿同一次启动看到内存地图。例如在一轮 QEMU 启动中，终端显示了 `[MEMORY] index=1 base=0x100000 length=0x700000 kind=USABLE`。这行说的是从物理地址 `0x100000` 开始的 7 MiB RAM，在本次启动中被归为可用。接下来沿这项数据看它怎样由 Limine 提供，由内核保存，再变成终端中的一行。
+
+第 05 章的主机观察程序自己填写两项地图，然后用 `airi_boot_validate()` 检查。现在还用同一个验证函数，但填表的是 C 入口 `airi_limine_start()`，条目来自这次开机时 Limine 写回的响应。第 07 章的启动脚本仍等待完整的串口标记，本章入口将在打印地图后才发出这个标记。
 
 <a id="boot-requests"></a>
 
@@ -20,7 +22,7 @@ memory_request.response → 响应对象
                                    {base, length, type}
 ```
 
-`entries[i]` 先取得第 i 条描述的指针，`entries[i]->base` 才读取物理起点。响应和条目指针使用启动环境中已经有效的虚拟地址，base 字段保存的是所描述范围的物理地址整数。内核还会用独立请求取得 HHDM 偏移和自身的物理、虚拟起点，才能把这些地址关系写入自有接口。
+`entries[i]` 先取得第 i 项描述的指针。沿章首这项看，`entries[1]` 指向 Limine 保存的第二项描述，C 通过这个有效的虚拟地址访问描述中的字段。`entries[1]->base` 得到的是这项记录所描述的物理起点 `0x100000`，`entries[1]->length` 则得到字节长度 `0x700000`。内核还会用独立请求取得 HHDM 偏移和自身装载的物理、虚拟起点。
 
 这里继续要求基础修订 6；它选择整套交接的行为。请求结构自己的 `revision` 则描述该种记录的修订，本次没有显式指定，随静态初始化取零。两者与第 02 章的引导程序发布版本 12.9.2 分别处理。页表模式请求也采用记录修订 0：按协议，mode 给出上界，下界采用 x86-64 的最低模式，两者在这里都是四级。结构中仍填写 max_mode/min_mode，但这两个显式字段要到请求修订 1 才参与选择。可选显示和引导器名称也各有自己的请求。
 
@@ -131,9 +133,7 @@ _Noreturn void airi_limine_start(void) {  // 汇编 call 进入的 C 入口，�
 
 现在各份必需响应都可以读取，适配层开始形成自有副本。识别值、版本和 size 来自 `AiriBootInfo` 的格式约定；HHDM 偏移与两种内核起点来自各自响应；kernel_size 用前面的链接标签地址整数差求出。引导器名称与版本经限容格式化进入自己的 loader 数组，可选身份响应缺失时采用备用文字。
 
-地图循环每次沿 `memory->entries[i]` 取得一个条目指针，先检查它非空，再读取 base、length、type。base 和 length 复制到 `boot_info.regions[i]`，type 经 `memory_kind` 转成自有 kind；指定成员初始化使保留字段置零。结果数组保存范围的描述，没有搬动这些范围内的 RAM。
-
-**继续追加固定字段、名称与逐项地图复制：**
+**继续在 `airi_limine_start()` 中追加固定字段和名称。**
 
 <!-- append: kernel/boot/limine.c -->
 ```c
@@ -148,6 +148,16 @@ _Noreturn void airi_limine_start(void) {  // 汇编 call 进入的 C 入口，�
     airi_snprintf(boot_info.loader, sizeof(boot_info.loader), "%s %s",  // 在自有 32 字节名称数组中合并引导器名与版本，自动限容
                   loader_request.response ? loader_request.response->name : "Limine",  // 有身份响应时读名称，缺少时用 Limine 备用文字
                   loader_request.response ? loader_request.response->version : "unknown");  // 同一次响应给出版本，缺少时用 unknown，终止零由格式化保证
+```
+
+### 把第二项地图复制到同一个下标
+
+本次 `memory->entry_count` 是 32，已经通过 128 项的上限检查。因此循环能按相同下标读取外部指针和写入自己的数组。执行到 `i == 1` 时，`memory->entries[1]` 指向章首那项记录。起点和长度直接复制，`memory_kind()` 将外部类型 `LIMINE_MEMMAP_USABLE` 转成自有的 `AIRI_MEMORY_USABLE`。从此主函数可以从 `boot_info.regions[1]` 取回这三个值。如果外部数组在这一项给出空指针，适配入口立刻调用 `airi_panic()`，还没有交出地图。
+
+**继续在同一函数内追加地图循环。**
+
+<!-- append: kernel/boot/limine.c -->
+```c
     for (uint32_t i = 0; i < boot_info.region_count; ++i) {  // 逐项复制有效地图，原始条目和自有数组索引一致
         if (!memory->entries[i])  // 每个外部条目本身也是指针，读其字段前必须检查
             airi_panic("null memory map entry");  // 一个条目为空就不能形成完整地图，立即报告
@@ -158,7 +168,9 @@ _Noreturn void airi_limine_start(void) {  // 汇编 call 进入的 C 入口，�
     }
 ```
 
-必需副本已经形成，显示响应另行可选。代码依次检查响应、数量、数组和第一项指针，只适配RGB模式。no-framebuffer宏略过这整段，静态framebuffer保持零，必需地图仍可使用。
+### 如果引导器提供了画布，另存显示描述
+
+必需地图已经复制完。为了以后能绘图，适配入口可以再保存 Limine 提供的第一份画布。它先检查 `framebuffer_request.response` 是否存在，以及响应里是否真的包含第一项，再检查这项的颜色模式是否为 RGB。使用第 06 章写过的 `no-framebuffer` 配置时，`AIRI_TEST_NO_FRAMEBUFFER` 让预处理器略过整个可选分支，`boot_info.framebuffer` 保持初始的零值，后面的主函数照样能验证并打印地图。
 
 显示副本保存地址、尺寸、pitch 与颜色布局，像素仍留在原显示内存。`raw->address` 是已经映射的虚拟地址，按本次 `direct_map_offset` 减去偏移得到对应物理起点；以后的绘图仍使用虚拟地址字段。
 
@@ -198,13 +210,11 @@ _Noreturn void airi_limine_start(void) {  // 汇编 call 进入的 C 入口，�
 
 ## 主函数验证自有格式，再消费同一份副本
 
-info 借用静态 boot_info，不是入口临时数组。主函数先调用 airi_boot_validate，错误文字交 panic；通过以后才取 `&info->regions[i]` 读取当前条目。取得条目地址没有复制物理内存，也不会回到外部响应。
+`airi_kernel_main()` 收到的 `info` 指向适配层填好的静态对象 `boot_info`，其中 `regions[1]` 已经保存我们一路查看的记录。主函数先用 `airi_boot_validate(info)` 验证整份描述，错误文字交给 `airi_panic()` 从串口发出。通过时，先打印版本、名称、内核起点与直接映射偏移，再从这份数组打印各项地图。
 
 日志的 `%llu/%llx` 要求 unsigned long long，64 位字段先显式转为匹配类型，不能仅因位宽相同就忽略变参类型。内核位置、HHDM 和各区域因此都沿本次副本打印。
 
-假设本次某条 usable 长度为 `0x4000`，汇总就加入 16384 字节；这沿用第 05 章的统计规则，真实条目数量和长度则取自当前机器。boot reclaim 另算，继续保留。这里得到引导分类总量，等后面建立页面分配器以后，才另外记录哪些可用页已经借给调用者。
-
-**新建 `kernel/main.c`：**
+**新建 `kernel/main.c`。先写入口的验证和前三行摘要，地图循环紧接在后面。**
 
 <a id="code-kernel-main-c-1"></a>
 
@@ -226,6 +236,16 @@ _Noreturn void airi_kernel_main(const AiriBootInfo *info) {  // 接收适配层�
              (unsigned long long)info->kernel_physical_base,  // 转换成格式 %llx 所读取的 unsigned long long，避免仅按位宽猜类型
              (unsigned long long)info->kernel_virtual_base, (unsigned long long)info->kernel_size);  // 虚拟起点和跨度也按 %llx/%llu 的实参类型转换
     airi_log("[HHDM] offset=0x%llx", (unsigned long long)info->direct_map_offset);  // 记录本次直接映射偏移，说明虚拟与物理描述的关系
+```
+
+### 打印每项用途，再分别统计可用与待回收字节
+
+循环走到 `i == 1` 时，`r` 指向自有数组的第二项。两处 `%llx` 分别打印 `0x100000` 和 `0x700000`，`airi_memory_name(r->kind)` 查名称表得到 `"USABLE"`。循环结束后，`airi_memory_bytes(info, AIRI_MEMORY_USABLE)` 再沿着地图累加所有可用项，第二项贡献其中的 7 MiB。属于 `AIRI_MEMORY_BOOT_RECLAIM` 的长度单独累计，因为引导器留下的地址映射与数据仍在使用。末尾的成功标记走第 06 章写好的串口路径，由第 07 章的主机脚本接收。
+
+**追加地图输出、分类汇总和停机，完成主函数。**
+
+<!-- append: kernel/main.c -->
+```c
     for (uint32_t i = 0; i < info->region_count; ++i) {  // 只检查本次有效地图项，不把未使用槽位算进去
         const struct airi_memory_region *r = &info->regions[i];  // 取当前条目地址供只读检查，不复制整段内存
         airi_log("[MEMORY] index=%u base=0x%llx length=0x%llx kind=%s", i,  // 每个有效条目输出一次，索引对应当前自有数组位置
@@ -278,6 +298,20 @@ python3 scripts/first_boot.py  # 启动本轮虚拟机并等待完整串口标�
 SH
 ```
 
-应依次出现 BOOT_INFO、KERNEL、HHDM、各项 MEMORY、MEMORY_SUMMARY 与完成标记，固件/引导器自身还可能先输出 BOOT 相关文字。区域数和地址由本次固件布局决定，不强行要求等于主机夹具。
+一次 256 MiB 的 QEMU 启动打印了这些行。中间的其余地图条目省略，实际条目数与地址由本次启动环境决定。
+
+```text
+[BOOT_INFO] version=1 regions=32 loader=Limine 12.9.2
+[KERNEL] physical=0xbc39000 virtual=0xffffffff80000000 size=86016
+[HHDM] offset=0xffff800000000000
+[MEMORY] index=0 base=0x0 length=0xa0000 kind=USABLE
+[MEMORY] index=1 base=0x100000 length=0x700000 kind=USABLE
+…
+[MEMORY_SUMMARY] usable_bytes=217690112 boot_reclaim_bytes=44118016
+[LESSON] Hello from AiriOS P1
+[AIRI_LESSON_READY] boot info validated; serial only
+```
+
+若串口最后只出现 `required Limine memory map is missing`，说明 `airi_limine_start()` 已运行，但没有通过原始响应检查，`airi_kernel_main()` 也还没有开始验证。如果此前用了第 06 章的 `missing-memory` 配置，这条错误来自宏把局部 `memory` 设为 `NULL` 的分支。回到本节的 `normal` 构建，再启动该目录下的 ISO，就会恢复读取实际响应。若能看到 `[BOOT_INFO]` 却缺少完成标记，可以从 `serial.log` 末尾判断已经打印到哪个阶段。
 
 主函数验证并打印后仍停机。现在内核可以说明本次启动的内存，却不能等待用户再问一条命令；下一步保存输入和日志状态，让启动后的查询能够持续进行。

@@ -4,7 +4,7 @@
 
 编译器本身仍运行在主机上，为另一种机器或环境生成代码，这称为交叉编译。LLVM 是一组编译工具，Clang 把 C 变成目标代码，LLD 将目标文件连成可装载的程序。macOS 系统 Clang 和 Homebrew 安装的 LLVM 可以同时存在；Homebrew 是主机的软件包管理器，本章用它的安装位置优先选择内核工具，目标架构与具体选项稍后进入构建规则。
 
-两类产物需要把工具角色分开保存：CC 是内核 C 编译器，LD 是内核链接器，HOST_CC 构建直接在主机运行的观察程序。Make 将根据所选目标消费这些变量；当前先组成它将收到的路径和参数，尚不编译内核。
+留在上一章创建的学习目录，本章新建 `scripts/tools.py`，继续使用同一个 `scripts/`。我们会得到一组可以交给 Make 的参数。Make 是以后负责按规则执行编译的程序，其中 `CC` 指定内核 C 编译器，`LD` 指定内核链接器，`HOST_CC` 指定在主机上编译观察程序所用的编译器。现在先打印参数，等第 06 章写好构建规则，再用这组参数真正编译内核。
 
 ## 先让脚本定位到自己的工程
 
@@ -35,17 +35,13 @@ ROOT = Path(__file__).resolve().parents[1]  # 当前文件在 scripts 中；第�
 
 现在选择 Clang。启动文件名是 clang，Homebrew 安装这一组文件的配方却叫 llvm，因此调用为 `tool("clang", "llvm")`。两个参数共同形成上面的候选路径；没有配方时，默认的 `formula=None` 就跳过这一步。
 
-查找顺序决定了两份工具同时存在时的结果：
+### 已指定 Clang 路径时，先核对这一个文件
 
-1. 对应 AIRI 环境变量已经设置时，只验证并使用这条路径；无效就报错。
-2. macOS 且给出了配方时，依次检查 `/opt/homebrew`、`/usr/local` 下的配方目录。
-3. 尚未选中才交给 PATH 搜索。
+假设要让工程使用自己安装的 Clang。运行构建命令前可以将它的路径写进环境变量 `AIRI_CLANG`。调用 `tool("clang", "llvm")` 时，`name` 是字符串 `"clang"`，第一行将它转成大写并加上 `AIRI_`，于是接下来的检查就是 `'AIRI_CLANG' in os.environ`。`os.environ` 是当前进程收到的环境变量映射。检查键是否存在，可以区分这个变量没有设置和设置成了空字符串。
 
-这扩展了上一章仅按 PATH 查找的策略。比如 PATH 先出现系统 Clang，Homebrew 中另有可执行的 Clang，本章仍优先采用后者；设置 `AIRI_CLANG=/some/llvm/bin/clang` 后，则连 Homebrew 也不再尝试。Linux 跳过 Homebrew 分支。
+例如，本章最后的失败观察会传入 `AIRI_CLANG=''`。进入 `if` 后，`value` 是空字符串，`not value` 立即成立，函数就在这里报错。传入非空路径时，再用 `is_file()` 检查它是不是文件，用 `os.access(..., os.X_OK)` 检查当前用户能否执行。路径有效时的 `return` 会立刻结束本次查找。
 
-`os.environ` 是“环境变量名 → 字符串值”的映射，`in` 判断键是否存在。变量名由命令名转换，`ld.lld` 对应 `AIRI_LD_LLD`。空字符串也表示设置过变量，所以必须拒绝，而不能悄悄改选另一份工具。候选路径用 `is_file()` 与 `os.access(..., os.X_OK)` 分别检查文件和执行权限；错误中的 `!r` 保留引号，让空值也能看清。
-
-**追加到 `scripts/tools.py` 末尾：**
+**在 `scripts/tools.py` 末尾开始写 `tool()`。这一段先处理显式设置，下面两段继续写在同一函数内。**
 
 <a id="code-scripts-tools-py-2"></a>
 
@@ -59,11 +55,31 @@ def tool(name, formula=None):  # name 是命令名；formula 默认 None，表�
         if not value or not candidate.is_file() or not os.access(candidate, os.X_OK):  # 空值、非文件或不可执行均拒绝
             raise RuntimeError(f'{variable} must name an executable file: {value!r}')  # !r 保留引号，空值也能看清
         return str(candidate.absolute())  # 返回绝对路径字符串；保留符号链接名，不调用 resolve
+```
+
+`absolute()` 在相对路径前补上当前工作目录。这里需要保留文件名，例如 `ld.lld` 可能是指向通用 `lld` 的符号链接，启动时以 `ld.lld` 这个名称进入，链接器据此选择模式。前面 `ROOT` 要找到模块实际所在的工程，才需要跟随链接的 `resolve()`。
+
+### 省略显式路径时，再检查安装目录和 PATH
+
+未设置 `AIRI_CLANG` 时，`tool("clang", "llvm")` 会在 macOS 上先查 Homebrew 的 LLVM 目录。第一次循环将 `/opt/homebrew`、配方 `llvm`、`bin` 和文件名 `clang` 接成 `/opt/homebrew/opt/llvm/bin/clang`。这份文件有效就立刻返回。找不到时，循环才以 `/usr/local` 重试。Linux 会越过这个循环。
+
+**追加 Homebrew 查找，首行与前面的 `if variable in os.environ` 对齐。**
+
+<!-- append: scripts/tools.py -->
+```python
     if platform.system() == 'Darwin' and formula:  # macOS 且已给配方名时才进入 Homebrew 搜索
         for prefix in ('/opt/homebrew', '/usr/local'):  # 元组按此顺序提供 Apple Silicon、Intel 两个候选前缀
             candidate = Path(prefix) / 'opt' / formula / 'bin' / name  # Path 的 / 拼成路径，不是数值除法
             if candidate.is_file() and os.access(candidate, os.X_OK):  # 候选必须实际存在且具有执行权限
                 return str(candidate)  # 第一个有效候选结束搜索，后面的目录不再尝试
+```
+
+走到下面时，Clang 还没有选定。此时沿用上一章的 `shutil.which()`，按 PATH 查找 `clang`。找到就把路径交给调用者，找不到才报告各平台对应的依赖包。等本章最后打印构建参数时，`CC=...` 后面那段路径就来自上述三个返回位置之一。
+
+**继续在 `tool()` 内追加 PATH 查找和最后的报错，完成这个函数。**
+
+<!-- append: scripts/tools.py -->
+```python
     path = shutil.which(name)  # 前两种策略未选中时，按 PATH 从左到右寻找命令
     if path is not None:  # which 的失败值为 None，成功值为路径字符串
         return path  # 将 PATH 选中的文件交给后续构建调用
@@ -72,10 +88,6 @@ def tool(name, formula=None):  # name 是命令名；formula 默认 None，表�
                        'Arch/CachyOS: pacman -S clang lld llvm qemu-system-x86 edk2-ovmf xorriso mtools make. '  # Arch 系工具包名
                        'Firmware must also match config/deps.lock.json.')  # 工具安装之外，固件还须匹配项目锁
 ```
-
-沿 `tool("clang", "llvm")` 的一次正常查找看结果：没有 AIRI_CLANG 覆盖，且 `/opt/homebrew/opt/llvm/bin/clang` 存在并可执行时，循环就在这里返回。函数不再检查第二个 Homebrew 前缀，也不继续搜 PATH；返回值只保存选中的路径，编译器还没有运行。显式覆盖和 Linux 路径按前面同一顺序处理。
-
-返回工具路径时还要保留启动名称。例如 ld.lld 可能是指向通用 lld 的符号链接，启动时使用 ld.lld 这个名字会参与链接模式选择，因此这里只补成绝对路径。ROOT 则需要追溯 tools.py 的真实源码位置，才适合使用 resolve；两种处理分别服务启动工具和定位工程。缺少工具的异常继续列出 macOS、Debian/Ubuntu 与 Arch/CachyOS 包名。
 
 ## 把三种角色交给同一次 Make 调用
 
@@ -119,6 +131,15 @@ PY
 if AIRI_CLANG='' PYTHONPATH=scripts python3 -c 'from tools import tool; tool("clang", "llvm")'; then exit 1; fi  # 显式空路径必须失败；若意外返回成功则以非零中止
 ```
 
-第一段应显示实际找到的主机编译器路径与内核构建参数；这证明工具选择和 argv 组成已经完成，仍未执行构建。第二段的 `AIRI_CLANG=''` 应报告无效可执行路径，停止在调用 Make 之前；如果它意外成功，shell 的 then 才以 1 中止这组观察。
+在本机 Linux 上，第一段打印了以下两行。
+
+```text
+/usr/bin/cc
+['/usr/bin/make', '-j4', 'PROFILE=normal', 'CC=/usr/bin/clang', 'LD=/usr/bin/ld.lld', 'HOST_CC=/usr/bin/cc', 'kernel']
+```
+
+第一行是这次找到的主机编译器。第二行是传给 Make 的列表。正常编译时，第一项会成为要启动的程序，`CC=/usr/bin/clang` 则是一整项参数。macOS 可能显示 Homebrew 下的 `gmake` 和 `clang`，位置不同，仍可以按同样顺序对照每一项。
+
+最后一条命令有意传入空路径，出现 `AIRI_CLANG must name an executable file: ''` 就是命中了前面写的拒绝分支。如果第一段就报同一错误，先检查当前 shell 是否已设置 `AIRI_CLANG`。要恢复自动查找，可以执行 `unset AIRI_CLANG` 后再试。若错误是 `Missing ld.lld`，则是 Clang 已经选定，轮到列表里的链接器时缺少可执行文件。
 
 macOS 缺少依赖时用 `brew install llvm lld qemu xorriso mtools make` 安装，再运行同一段观察。下一步将准备编译之外的输入：CPU 启动时先执行的固件、装入内核的引导程序，以及双方共享的协议声明。

@@ -10,9 +10,9 @@
 
 这段分工让固件提供通用的启动环境，由引导器处理内核采用的文件格式与交接协议。进入内核时，Limine 还会留下内存地图等启动数据；内核适配代码读取这些描述，再逐步建立自己的内存管理和设备服务。第 05 章先设计自有启动描述，第 06–08 章把这条路径实际接通。
 
-因此准备脚本要取得三类材料：虚拟机器首先执行的 OVMF 固件、随后执行的 Limine 引导程序，以及编译内核适配代码时读取的 C 协议头 `limine.h`。协议头声明双方约定的数据布局和标识常量；真正装载内核、填写响应的是运行中的 Limine。光盘启动还需要它提供的启动映像，第 07 章会把这些文件放进介质。
+沿第 07 章将要启动的光盘看这三种输入。QEMU 开机时从 `edk2-x86_64-code.fd` 取得 OVMF 的代码。OVMF 在光盘上找到并运行 Limine 的 `BOOTX64.EFI`，由 Limine 装入 AiriOS。光盘上还有一份 `limine-uefi-cd.bin`，供制盘工具建立 UEFI 启动入口。至于 `limine.h`，它在更早的时候已经发挥作用。Clang 编译 AiriOS 的适配代码时从这个头文件取得数据布局和标识常量，等到启动后，运行中的 Limine 才按这些约定填写响应。
 
-同一个文件名可能对应不同版本的字节。先固定 URL、版本和摘要，下载与复制都按同一组记录核对，后面的装载和响应格式才有确定输入。
+把准备过程加到上一章的学习目录。我们会写一份记录来源和摘要的锁文件，再写一个脚本按记录填充 `third_party/`。例如版本不同的 Limine 可能都包含名为 `BOOTX64.EFI` 的文件，因此脚本要用锁文件里的 SHA-256 辨认这一版实际包含的字节。最终打印 `Limine 12.9.2` 时，后几章就有了可以编译、制盘和启动的外部材料。
 
 ## 锁文件描述材料，脚本据此取得真实文件
 
@@ -100,9 +100,9 @@ def digest(path):  # 输入文件路径，返回其全部字节的 SHA-256 十�
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()  # 先读原始字节再计算摘要，hexdigest 将结果转为锁文件使用的字符串
 ```
 
-现在考虑归档还不存在的第一次准备。download 先建立缓存目录，让 curl 将 URL 内容写入 `.download` 临时路径。`-f` 使 HTTP 错误失败，`-L` 跟随重定向，`--retry 3` 重试可重试的传输错误，`check=True` 把非零退出转为 Python 异常；这时后续校验不会继续。
+以第一次取得 Limine 归档为例。稍后传进 `download(url, path, sha)` 的三项值分别是锁文件中的发行 URL、学习目录下的 `third_party/limine-binary.tar.gz`，以及归档的期望摘要。目录还没有建立，`path.exists()` 返回假，脚本进入下载分支。curl 写到旁边的 `limine-binary.tar.gz.download`。参数列表按上一章的方式交给 `subprocess.run()`，其中 `-o` 后面的一项是输出文件，`-L` 允许跟随发行链接的重定向。HTTP 或传输失败导致 curl 非零退出时，`check=True` 让 Python 当场抛出异常。
 
-curl 正常结束也只说明传输结束。脚本还要读取临时文件计算摘要：相符才通过 replace 移到正式缓存，不符则删除临时文件并报错。下次已有正式文件且摘要符合时直接复用，否则重新下载。因此返回以后，调用方才能把正式路径作为符合预定输入的材料使用。
+curl 正常退出后，`digest(temporary)` 才读取临时文件。如果返回的摘要和 `sha` 一致，`temporary.replace(path)` 把这份字节移到正式路径，后面的展开步骤从正式路径读取。摘要不一致时，`unlink()` 删除本次下载，再报告对应的 URL。如果下次进入函数时正式文件仍符合摘要，第一行里的两个条件都为假，整个下载分支都会跳过。
 
 **追加到 `scripts/deps.py` 末尾：**
 
@@ -143,7 +143,7 @@ def prepare():  # 按同一锁文件准备引导器、协议头和两份固件�
     dest=ROOT/'third_party/limine'  # 展开后的引导文件保存在独立目录
 ```
 
-归档已经就绪，制作启动介质时需要的却是其中的 BOOTX64.EFI 与 CD 启动映像。dest 指向 `ROOT/'third_party/limine'`，所以接下来检查的是展开文件。例如 `dep['files'].items()` 交出 BOOTX64.EFI 这一项时，name 取得文件名字符串，sha 取得该文件的期望摘要，`dest/name` 就定位到 `ROOT/'third_party/limine/BOOTX64.EFI'`。
+归档通过检查后，接下来要让第 07 章能直接打开其中的 `BOOTX64.EFI` 与 CD 启动映像。第一次还没有展开目录，`dep['files'].items()` 从锁文件交出 `BOOTX64.EFI` 的名字和它自己的摘要。此时 `dest / name` 是 `third_party/limine/BOOTX64.EFI`，这和刚核对完的 `third_party/limine-binary.tar.gz` 是两个文件。一个供制盘使用，另一个供当前函数展开。
 
 先判断这份文件是否存在。缺失时 `not ...is_file()` 已为真，or 不再读取摘要；存在时才调用 digest 比较字节。生成器按 any 的需要逐项给出这些判断，any 遇到第一个真值便触发重新展开，两项全为假才复用已有文件。只缺一项时，重新展开的仍是整个归档，而非只下载这一项。
 
@@ -167,7 +167,9 @@ member 保存归档成员描述，extract 才按这个描述写出文件。with 
                     tar.extract(member,dest,filter='data')  # 在 dest 中展开成员；data 过滤器拒绝危险路径和不允许的成员
 ```
 
-到这里，archive 保存经过归档摘要校验的压缩包，dest 保存启动介质稍后要读取的展开文件。协议头来自另一份记录：`lock['protocol']` 给出它自己的 URL、固定 commit 与摘要，download 将匹配内容放到 `ROOT/'third_party/limine.h'`。编译器稍后读取声明，固件执行的则是前面展开的 EFI 程序。
+展开完后，`BOOTX64.EFI` 已放在 `dest / "BOOTX64.EFI"`，下次进入 `prepare()` 时会在这里检查它的摘要。当前这次展开依赖已经校验的整个归档，循环结束后就接着准备协议头。
+
+`lock['protocol']` 给出 `limine.h` 的 URL、固定提交和摘要。再次调用 `download()`，这次传入的正式路径是 `third_party/limine.h`。第 06 章编译 `kernel/boot/limine.c` 时，Clang 会根据 `-Ithird_party` 到这个目录寻找 `#include <limine.h>` 对应的文件。
 
 **继续追加协议头准备，仍在 prepare 内：**
 
@@ -183,9 +185,9 @@ member 保存归档成员描述，extract 才按这个描述写出文件。with 
 
 剩下两项来自 `lock['firmware']` 列表。每次 item 是含 name 与 sha256 的字典；处理 code 记录时，target 就是工程 firmware 目录下的 edk2-x86_64-code.fd，随后同样处理 vars。先检查工程缓存：存在且摘要相符便 continue 到下一项，否则才寻找本机安装中的匹配来源。
 
-OVMF 的 code 是只读机器码，vars 是可写变量的初始映像。候选位置先从所选 QEMU 安装目录旁的 share 推导，再尝试列出的常见目录。对 QEMU 路径使用 resolve 是为了找到安装目录，不将解析后的名字当启动命令。筛选生成器只交出存在且摘要符合的路径，`next(..., None)` 取第一份；没有匹配便报错，不能改用同名但字节不同的固件。
+对于变量初值 `edk2-i386-vars.fd`，如果学习目录里的这份文件缺失或摘要不符，脚本先用上一章的 `tool()` 找到 QEMU，再用 `resolve()` 沿符号链接找到安装位置。例如 QEMU 安装在 `/usr/bin/` 时，第一处候选由该路径推得 `/usr/share/qemu/edk2-i386-vars.fd`。本次循环中的 `item['sha256']` 始终是变量初值的期望摘要，每个候选都要与它比较。生成器只交出存在且摘要相符的路径，`next(..., None)` 取第一个。没有这样的候选时，异常会指出缺少哪一份固件。
 
-找到来源以后，copyfile 将它复制到工程缓存。实际启动再复制一份 vars，使本次变量写入不修改下次还要用的初值。循环两项都完成后，prepare 才返回最初读取的同一份 lock。
+找到后，`shutil.copyfile(source, target)` 将这份初值复制进学习目录。第 07 章启动 QEMU 时，再从这份初值复制出一个可写文件，让固件在这次启动中更新它。下次启动仍可以从 `third_party/firmware/edk2-i386-vars.fd` 开始。同一轮循环还要求只读固件代码准备完毕，两项都通过以后，`prepare()` 才返回最初读取的 `lock`。
 
 **最后追加固件准备与返回，完成 prepare：**
 
@@ -213,7 +215,7 @@ OVMF 的 code 是只读机器码，vars 是可写变量的初始映像。候选�
 
 ## 在学习目录准备材料，再检查结果
 
-传输失败会在临时文件校验和解包之前停止，先前经过校验的正式缓存仍可保留。修复网络后运行同一准备命令，版本与摘要不随网络失败改变。需要代理时可在 shell 中设置 HTTPS_PROXY，curl 子进程继承它；参考环境的 `export HTTPS_PROXY=http://127.0.0.1:7897` 指本机 7897 端口，其他电脑应采用自己的实际通路。代理只改变传输，不改变摘要条件。
+前面写的 `prepare()` 能从本机安装目录找符合摘要的固件。如果安装的 QEMU 恰好附带了另一版，下面的命令先取得锁文件所需的两份固件，再调用 `prepare()`。这样进入固件循环时，`target` 已经是校验过的文件，两次循环都直接走 `continue`。
 
 <a id="firmware-inputs"></a>
 
@@ -249,6 +251,8 @@ PY
 SH
 ```
 
-出现 `Limine 12.9.2`，表示两份公开来源固件已按锁文件核对，prepare 也完成了引导文件与协议头的准备。后续 prepare 会复用这些已校验缓存；重新执行上面的完整命令会重新取得并核对同一固定版本。失败时保留的压缩包和临时文件都还不是成功材料，按报错修复网络、工具或来源后重跑本块。
+出现 `Limine 12.9.2` 后，可以在 `third_party/limine/` 找到展开的 `BOOTX64.EFI`，在 `third_party/` 找到 `limine.h`，在 `third_party/firmware/` 找到两份后缀为 `.fd` 的固件。稍后内核构建与启动会各自从这些路径读取材料。
+
+如果前两条 curl 命令就报告连接或 TLS 错误，这一轮还没进入 Python 的摘要检查。先恢复能访问发行地址的网络，再运行同一组命令。如果已经出现 `firmware SHA-256 mismatch`，错误字符串会指出哪份解压后的固件不符合锁文件。此时保留原来的期望摘要，重新从给出的版本取得相应文件。只要这轮未通过摘要检查，那份 `.download` 就不会替换已有的正式固件。
 
 固定协议声明见 [Limine 协议](https://github.com/Limine-Bootloader/limine-protocol/blob/3a0526b700e356f0eac1b71a77697b3fd1c707a3/PROTOCOL.md)。到这里准备的是以后装载内核的环境，还没有自己的内核入口。接下来先实现字节操作与格式化：它们先由主机观察入口调用，之后再进入同一工程构建的内核。
