@@ -1,8 +1,8 @@
 # K16 · 接管四级页表，让页权限产生真实故障
 
-页池能交出一页 RAM，却还不能决定用哪个 C 地址读它。当前翻译依赖 Limine，本章将用自己借出的页保存表项，把正在执行的代码、栈、启动数据和 HHDM 都接到新根，再将根物理地址装入 CR3。
+上一章从页池借出 `0x1000` 后，可以用 Limine 已建立的直接映射访问它。现在希望自己决定一个虚拟地址能访问哪一页，以及它是否允许写入和执行。我们先用页池提供的内存建立一套表，让代码、当前栈和直接映射在换表后仍能访问，再将新根表的物理地址装进 CPU 的 CR3。
 
-随后同一数据页经 HHDM 写入、经新别名读出，再分别尝试只读写入、NX 取指和解除后的读取。这样表项、CPU 检查、异常现场与最后回收属于同一对象的连续过程。
+随后用这一份新页表观察一页数据。先从可写的直接映射写入 `0xc3`，再从新建的只读地址 `0xffffc00000000000` 读回。同一物理页因此有两个虚拟地址，各自有不同权限。向新地址写入或从那里取指时，CPU 应产生 K14 已经能够报告的异常。最后解除这个地址的映射，再读取一次，错误码应表明这次没有对应的映射。
 
 先写 vm.h/paging.c，再接链接边界、异常探针、memory 与主机观察，最后构建。页池和 K14 异常继续保留。本章只建内核 supervisor 映射，还没有用户位、进程隔离或用户指针接口。
 
@@ -43,7 +43,7 @@ bool airi_vm_activate(const struct airi_address_space *space); // x86 启用 NX/
 
 ## 新路径缺几张表，只借出并登记本次需要的部分
 
-CPU 按物理地址读表，C 填表却需要虚拟指针。table 把表物理地址加 HHDM 偏移后解引用，建新根时借旧映射，切根后则依靠新根保留的同一布局。每张新表先清零才发布到父项，避免旧字节被误判为已有映射。
+假设新的根表页借到了 `0x1000`。CPU 以后会从 CR3 按这个物理地址访问它；当前 C 代码填写表项时，`table(s, 0x1000)` 先加现有的 HHDM 偏移，得到可以写入的虚拟指针。此时 CPU 还在使用 Limine 的旧根，`airi_vm_create()` 可以借原有直接映射先清零整张表。切根以后，同一个辅助函数仍能通过新根保留的直接映射修改这些页表。
 
 映射演示分支最多缺三张中间表，made 记本次新页，links 记父项地址，count 只计已经连接的部分。若第三张耗尽，前两张不是可以忽略的临时值：要清除父链接、失效活动缓存，再归还这两页，数据页仍归调用者。发现大页或已有叶子也走统一 rollback，只撤销本次新增，不破坏旧分支。
 
@@ -93,7 +93,7 @@ bool airi_vm_create(struct airi_address_space *s, struct airi_page_pool *pages, 
 
 create 已借出并清零空根，table 则能通过 HHDM 填这张表。map 接下来从根沿 384/0/0/0 的演示路径前进：每缺一层才借页、清零、登记父链接，叶子最后一次写入数据页和权限。若中途失败，made/links 只撤回本次建立的部分。
 
-**继续追加映射与失败回滚：**
+**开始追加 `airi_vm_map()`。先检查输入，从根表走到叶子所在的表。**
 
 <!-- append: kernel/arch/x86_64/paging.c -->
 ```c
@@ -120,6 +120,18 @@ bool airi_vm_map(struct airi_address_space *s, uint64_t address, uint64_t physic
         }
         current = table(s, *entry & ADDRESS); // 去掉权限位后取得下一层物理表的直接映射。
     }
+```
+
+### 交出一条新映射，或撤回已经连入的表
+
+演示地址经过三轮后，`current` 指向最末级的 PT。把下标 0 的槽填上数据页地址、存在位和权限，CPU 便可以用这条路径访问数据。调用者给的 `flags` 为 0 时，叶子存在、不可写且带 NX，后面两种保护错误正由这些位决定。
+
+假如走表时只有两页可借，建到第三层便会跳到 `rollback`。前两级的父槽地址已经保存在 `links`，新借的表页地址则在同下标的 `made`。此处先沿 `links` 逆序清掉引用，再让活动地址空间的旧翻译失效，然后才能归还 `made` 中的页。这样下一次借页者可以改写这些字节，而页表路径中已没有入口会把它们当表继续读取。
+
+**继续追加叶子发布和失败回滚，闭合映射函数。**
+
+<!-- append: kernel/arch/x86_64/paging.c -->
+```c
     uint64_t *leaf = &current[(address >> 12) & 511]; // 最后一级的索引消费第 12–20 位。
     if (*leaf & PRESENT) // 禁止静默覆盖已有映射，避免失去原数据页所有者。
         goto rollback; // 此时通常没有新建表，仍走统一回滚出口。
@@ -506,8 +518,6 @@ void airi_memory_init(const AiriBootInfo *info) { // 在异常设施安装后调
 }
 ```
 
-继续处理下一处：
-
 已有页演示只增加 virtual_memory_init 调用；下面在文件末尾追加其定义与所需助手，先完成启动映射再进入权限演示。
 
 <!-- append: kernel/mm/memory.c -->
@@ -550,6 +560,16 @@ static void virtual_memory_init(const AiriBootInfo *info) { // 借用加载器�
     }
     for (uint64_t v = (uintptr_t)__kernel_start; v < (uintptr_t)__kernel_end; v += AIRI_PAGE_SIZE) // 覆盖代码、静态表、BSS和当前内核栈。
         require_map(v, info->kernel_physical_base + v - info->kernel_virtual_base, kernel_flags(v)); // 按链接器边界赋予权限。
+```
+
+### 另外保留显示设备原来的地址
+
+前面的 RAM 循环已经明确跳过 `AIRI_MEMORY_FRAMEBUFFER`。如果启动数据确实给出了可用画布，接下来按像素布局算出 `fb->pitch * fb->height`，得知需要保留多少字节。将物理和虚拟起点分别向下对齐以后，两边保留相同的页内偏移。因此原来的像素指针切根后还可以沿原虚拟地址访问同一个设备字节。这里给叶子设置 `AIRI_VM_DEVICE`，页表函数才会加入设备所需的缓存控制位。
+
+**继续在 `virtual_memory_init()` 中追加可选显示映射。此时 CPU 仍使用旧根表。**
+
+<!-- append: kernel/mm/memory.c -->
+```c
     if (airi_framebuffer_valid(&info->framebuffer)) { // 可选显示存在时保留其真实设备映射。
         const struct airi_framebuffer *fb = &info->framebuffer; // 指针仍借用静态 BootInfo。
         uint64_t virtual_address = fb->virtual_address; // 保持原显示接口中已有地址不变。
@@ -605,7 +625,7 @@ arena 是真实对齐数组，模拟物理地址只是编号，offset 将编号 
 
 两个相邻叶子共用中间表，解除第一项必须留下第二项的路径，全部解除才回收三层空表。另将空闲表页限为两张，新分支需三张，第三次失败应收回前两张、根项归零，调用者的数据页不被误收。只检查 map=false 无法证明这些结果，所以继续检查资源状态。真实权限和 CR3 仍由 guest 证明。
 
-**新建 `tests/unit/vm_test.c`。** 模拟物理页只允许落在 arena 的十六页范围。
+**新建 `tests/unit/vm_test.c`，先建立一份由十六页数组承载的地址空间。**
 
 <!-- write: tests/unit/vm_test.c -->
 ```c
@@ -629,6 +649,16 @@ int main(void) { // 宿主仅观察内存中的表和资源变化。
     unsigned flags = 0; // 接收叶子权限。
     assert(airi_vm_lookup(&space, AIRI_VM_DEMO_ADDRESS + 57, &translated, &flags)); // 软件查询允许页内地址。
     assert(translated == data + 57 && flags == AIRI_VM_WRITE); // 保留偏移，默认 NX。
+```
+
+### 解除其中一个别名时，保留另一个仍在使用的路径
+
+刚才用根、数据和三层中间表共借出五页，池中还剩十一页。下面在相邻虚拟页为同一数据页建立一个可执行别名。新地址只改变最末一级的索引，因此不会再借表页。解除第一个别名时，第二个仍可查询，三层表也继续被它使用。只有最后一个别名解除以后，空闲量才回到十四页。数据页与根表仍各持有一页。
+
+**继续追加对输入边界、别名共享和解除映射的检查。**
+
+<!-- append: tests/unit/vm_test.c -->
+```c
     assert(!airi_vm_map(&space, AIRI_VM_DEMO_ADDRESS, data, 0) && pool.free == 11); // 拒绝覆盖，不消耗额外页。
     assert(!airi_vm_map(&space, AIRI_VM_DEMO_ADDRESS + 1, data, 0)); // 拒绝未对齐 VA。
     assert(!airi_vm_map(&space, 0x0000800000000000ull, data, 0)); // 拒绝不规范 48 位地址。
@@ -642,6 +672,16 @@ int main(void) { // 宿主仅观察内存中的表和资源变化。
     assert(airi_vm_unmap(&space, AIRI_VM_DEMO_ADDRESS + 4096) && pool.free == 14); // 最后一个叶子移除，三张空表全部归还。
     assert(!airi_vm_unmap(&space, AIRI_VM_DEMO_ADDRESS + 4096)); // 再次解除不存在映射必须失败。
     assert(airi_page_free(&pool, data) && pool.free == 15); // 只有调用者归还数据页，根仍由地址空间持有。
+```
+
+### 只留下两张空闲页，核对第三次分配的失败
+
+此时已归还数据页，只保留根表。下面从余下十五页借走十三页。再次尝试建立演示分支时，映射函数用完剩余两页后拿不到第三张表，应执行前面写好的回滚。最终空闲量仍为两页，软件查询找不到这个地址，根表项也全是零。观察结束后，调用者再分别归还自己借用的十三页和空根。
+
+**追加耗尽运行及资源归还，完成主机观察。**
+
+<!-- append: tests/unit/vm_test.c -->
+```c
     uint64_t held[13]; // 借走剩余空间，只留两页，构造第三张表分配失败。
     for (unsigned i = 0; i < 13; ++i) // 有界准备明确的耗尽环境。
         held[i] = airi_page_alloc(&pool); // 这些页面暂由测试持有。
@@ -708,10 +748,11 @@ clean:
 clean:
 ```
 
-所有映射与故障恢复均已接入，运行主机边界检查和当前配置的真实启动回归。
+所有映射与故障恢复均已接入。下面先生成当前镜像，再运行主机检查，最后启动 QEMU。前面的编译或主机检查一旦失败，本轮命令便停在报错处。
 
 <!-- run -->
 ```sh
+sh -eu <<'SH'  # 构建失败后立即结束本轮操作，不启动旧的 ISO。
 ./airios build  # 构建自有页表内核与镜像。
 PYTHONPATH=scripts python3 - <<'PYVM'  # 原样交给Python，保留引号和寄存器文字。
 import subprocess  # 使用现有外部命令边界。
@@ -725,9 +766,18 @@ assert '[VM_DEMO_OK]' in text  # 三种故障与资源恢复必须真的完成�
 for code in ('0x3', '0x11', '0x0'):  # 每一种预期错误码都须来自PF。
     assert 'vector=14 error=' + code + ' ' in text  # 边界空格避免前缀误匹配。
 PYVM
+SH
 ```
 
-既有 QEMU 记录中，VM_READY 的根物理地址为 0x1000，三次 PF 的 error 为 0x3、0x11、0，CR2 都是演示地址；NX 的 RIP 也为目标页。VM_DEMO_OK 后继续 READY。页池空闲量随内核大小变化，应比较本次演示前后，不能固守某个历史数量。
+一次真实启动中，`[VM_READY]` 打印根表 `0x1000`，空闲页为 52962。接着三条向量 14 的报告中，CR2 都是 `0xffffc00000000000`。下面可以从每条错误码和 RIP 判断执行到哪一步。错误码中的 `0x11` 是二进制的第 4 位和第 0 位置一。
+
+| 当时执行的操作 | 实际错误码 | RIP 指向 |
+| --- | --- | --- |
+| 写只读映射 | `0x3` | 发出写操作的探针指令 |
+| 从 NX 映射取指 | `0x11` | 目标地址 `0xffffc00000000000` |
+| 解除映射后读取 | `0x0` | 发出读操作的探针指令 |
+
+演示结束的 `[VM_DEMO_OK]` 同样显示 52962 个空闲页。根和启动用表仍由内核持有，回到原数值的是演示时临时借用的表和数据页。
 
 调试 activate 前比较 kernel_space.root 与 CR3，安装后再读 CR3；direct_offset 给出访问物理根页的别名，x/512gx 可按索引走四层。PF 断点比较 frame 的 rip/error 与 CR2，尤其看 NX 多出的内部返回地址。这些调试位置用于解释现场；既有运行范围见验证记录。
 

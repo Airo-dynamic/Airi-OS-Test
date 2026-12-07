@@ -1,6 +1,6 @@
 # K14 · 让 CPU 故障成为可以定位的异常报告
 
-K13 的串口会话已经能持续处理命令。接下来要分配物理页、建立自己的地址映射，这些操作一旦写错，可能在某条指令处使 CPU 无法继续。串口发送函数已经存在，但 CPU 遇到故障时还需要知道去哪里执行，发送函数才有机会留下报告。
+L01 已经能用 GDB 停在 AiriOS 的 C 入口，并看到内核从自己的栈开始执行。接下来要让内核接管物理页和地址映射。如果 CPU 执行到一条无效指令或访问失败，我们也希望从串口知道停在哪条指令，以及故障前的栈指针是什么。串口发送函数已经写好，现在还要接住 CPU 发现错误后交出的执行现场。
 
 先让内核执行一条确定无效的指令 `ud2`。它的用途就是产生无效指令异常：CPU 不能按正常顺序继续执行这条指令，转而按硬件规定进入异常入口。我们要把这次入口接到 C 报告函数，留下故障指令地址和寄存器，再让这个已知演示从指定标签继续。第二个演示尝试装入无效的段选择子，用另一种硬件现场走同一条路径。一般故障没有预定恢复位置，报告后停止。
 
@@ -110,7 +110,7 @@ airi_tables_load: /* rdi 指向 GDT 描述符，rsi 指向 IDT 描述符。 */
 
 接着汇编逆序 `pop` 通用寄存器，恢复原来的 R12 和 RDI，略过 vector/error 两格，使 RSP 再次指向 CPU 保存的 RIP。`iretq` 才从这里取回 RIP、CS、RFLAGS、原 RSP、SS，恢复故障前的执行环境。如果 C 已经改写现场中的 rip，恢复的是新地址；若原样返回 `ud2`，同一条无效指令还会再次产生异常。
 
-**继续追加向量入口与公共现场保存/恢复：**
+**继续追加形成向量入口的宏。以 `TRAP 6` 为例，下面会先压一个零，再压 6，使公共处理函数能在相同位置读取错误码和向量。**
 
 <!-- append: kernel/arch/x86_64/traps.S -->
 ```asm
@@ -123,6 +123,16 @@ airi_trap_\number: /* 宏参数拼成唯一标签。 */
     pushq $\number /* 每个入口固定自己的 vector。 */
     jmp airi_trap_common /* 共享寄存器保存和 C 调用。 */
 .endm /* 结束宏定义。 */
+```
+
+### 生成 IDT 所需的汇编入口地址
+
+现在用这个宏生成入口。对于第一个演示，`TRAP 6` 建立 `airi_trap_6`，稍后把这个符号的地址写到 `idt[6]`。第二个演示走 `TRAP 13, 1`，它将 CPU 已压入的错误码留在原处，自己只压向量 13。下面列全这些入口，C 侧才能给对应表项填入可执行的地址。
+
+**继续追加各向量的宏调用。**
+
+<!-- append: kernel/arch/x86_64/traps.S -->
+```asm
 TRAP 0 /* 除零，无硬件错误码。 */
 TRAP 1 /* 调试异常。 */
 TRAP 2 /* 不可屏蔽中断，当前不主动启用设备源。 */
@@ -156,6 +166,16 @@ TRAP 29, 1 /* VMM 通信异常。 */
 TRAP 30, 1 /* 安全异常。 */
 TRAP 31 /* 保留向量。 */
 TRAP 255 /* 未单独登记的 IDT 项进入统一停止入口。 */
+```
+
+### 把完整现场交给 C
+
+从 `airi_trap_6` 跳过来时，栈上已有硬件保存的五项和入口补齐的两个值。公共段继续压入十五个通用寄存器，最后压的是 R15。因此当前 RSP 就是 `struct airi_trap_frame` 的起点，将这个地址复制到 RDI 以后，`airi_trap_dispatch()` 就能沿结构偏移读取 `vector=6` 和这次故障的 RIP。
+
+**追加公共入口的保存和 C 调用。**
+
+<!-- append: kernel/arch/x86_64/traps.S -->
+```asm
 airi_trap_common: /* CPU 现场和 vector/error 已形成。 */
     cld /* C ABI 要求字符串方向标志为零；iretq 会恢复原标志。 */
     pushq %rax /* 先保存最后在 C 结构中出现的通用寄存器。 */
@@ -177,6 +197,16 @@ airi_trap_common: /* CPU 现场和 vector/error 已形成。 */
     movq %rsp, %r12 /* C ABI 保证被调用者保留 R12。 */
     andq $-16, %rsp /* call 之前对齐到 16 字节，不假设异常发生点的栈对齐。 */
     call airi_trap_dispatch /* C 负责报告与明确登记的演示恢复。 */
+```
+
+### 从 C 返回后，按现场中保存的 RIP 恢复
+
+对于登记过的 `ud2`，C 返回之前把现场中的 RIP 改成 `airi_probe_ud_resume` 的地址。下面先用 R12 保存的现场指针恢复当前栈顶，然后从 R15 开始弹回通用寄存器。跳过 vector 和 error 后，RSP 才再次指向硬件原来保存 RIP 的位置。`iretq` 从这里读出的已是恢复标签的地址，因此下一条探针指令是那里的 `ret`，会回到最初调用探针的 C 函数。
+
+**继续追加寄存器与硬件现场的恢复。**
+
+<!-- append: kernel/arch/x86_64/traps.S -->
+```asm
     movq %r12, %rsp /* 丢弃调用前可能增加的对齐空间。 */
     popq %r15 /* 从保存区域恢复通用寄存器。 */
     popq %r14 /* 顺序与压栈相反。 */
@@ -698,7 +728,15 @@ PYTRAP
 SH
 ```
 
-2026-10-15 的检查点记录中，正常镜像先报告向量 6/error=0、向量 13/error=0xfffc，CS 都为 8，随后输出 `[TRAP_DEMO_OK] ud=6 gp=13 resumed=2` 和 P1 READY。fatal 镜像则在第三次 UD 后停止。地址随本次链接布局变化，报告中的 RIP 应当用同一次构建的 ELF 定位。两组日志分别保存在 `artifacts/boot-normal`、`artifacts/boot-trap-fatal`。
+两组串口日志分别保存在 `artifacts/boot-normal/` 和 `artifacts/boot-trap-fatal/`。下面是正常镜像的一次输出，省略了两条异常之后各自的通用寄存器。RIP 来自这次链接出来的探针地址。
+
+```text
+[EXCEPTION] vector=6 error=0x0 rip=0xffffffff800039b3 cs=0x8 rsp=0xffffffff80022fa8 cr2=0x0
+[EXCEPTION] vector=13 error=0xfffc rip=0xffffffff800039ba cs=0x8 rsp=0xffffffff80022fa8 cr2=0x0
+[TRAP_DEMO_OK] ud=6 gp=13 resumed=2
+```
+
+正常镜像之后会发出 `[AIRI_P1_READY]`。故障镜像先完成同一对演示，再从未登记的入口执行第三次 `ud2`。它仍打印向量 6 和故障地址，但后面跟的是 `[AIRI_PANIC] unhandled CPU exception`。如果正常镜像中只看到了第一条异常，先用同次 `airios.elf` 查看这一条的 RIP，并查 `airi_trap_dispatch()` 是否认出了这份恢复登记。
 
 需要观察现场时，在 `airi_trap_dispatch` 设置断点，`p *f` 读取其参数指向的结构。尚未执行 C 序言时，第一实参仍在 RDI，可用 `p *(struct airi_trap_frame *)$rdi`，或先用 `stepi` 进入已建立局部符号的位置。再以 `x/i` 反汇编现场中的 RIP，UD 应指向 `ud2`，GP 应指向装载 DS 的指令。`idt[8].ist` 和 `tss.ist[0]` 则分别显示 DF 的栈选择和栈顶。
 

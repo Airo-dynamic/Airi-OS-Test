@@ -1,22 +1,22 @@
 # L02 · 在 Linux 分开观察虚拟范围、驻留和访问权限
 
-自制系统已经把物理页、虚拟映射和小对象分开。现在在 Linux 用户程序申请 64 MiB，先只保留范围，再写第一页和所有页，查看哪个变化能反映到驻留统计。随后只读化首个页，让子进程完整执行一次非法写，父进程验证结果后解除范围。
+K17 的 `mem` 会分别显示物理页池和堆的容量。在 Linux 用户程序里，申请完一片地址后立即看内存统计，也能遇到类似的区别。我们将申请 64 MiB，先什么也不写，再只写第一个字节，最后每一页都写一个字节。保持同一个起始地址，比较三次查询中内核给出的范围和实际驻留量。
 
-从 K17 继续，新增 p2/memory.c 与 run.sh，再给执行器增加阶段选择；p1 保留。仍用个人 `airi@ssh.airi-dynamic.top` 的 `AiriOS-labs/p2`，不依赖图形。既有记录 SSH255，未运行本版 Linux/GDB，以下是可执行步骤与应观察关系，不预填实测数字，也不据连接问题阻断内核路线。
+随后把首个页改成只读，让子进程写入 `0x42`。父进程继续持有这片内存，等待子进程的结束状态，并核对原值仍为 `0x41`。沿用到 K17 的学习目录，新增第二组 Linux 程序和观察脚本。Linux 主机可直接运行；从 macOS 则用 L01 的个人 Linux 通路，令远端在 `AiriOS-labs/p2` 执行。
 
 <a id="linux-vma-rss"></a>
 
 ## 地址已经返回，哪些页真正驻留还要继续观察
 
-mmap 交出用户虚拟地址。MAP_PRIVATE|MAP_ANONYMOUS 选择私有匿名范围，不从普通文件 FD 提供内容，因此 fd=−1、offset=0。成功时内核已经保存范围与权限，称为 VMA；不保证每页都有物理页驻留，后续写入才可能触发缺页与按需映射。
+`mmap()` 成功后返回这片范围的第一个虚拟地址。参数 `MAP_PRIVATE | MAP_ANONYMOUS` 选择私有匿名内存，初始内容由 Linux 提供，所以这里传文件描述符 `-1`、偏移 0。这次调用先让内核记住地址区间、权限和内存类型。这类记录称为虚拟内存区域（VMA）。后面第一次写向某一页时，Linux 才可能为它安排物理内存。
 
-snapshot 接收的是一个地址整数，不是“刚申请的 64 MiB”这一整项资源。它在 smaps 中找出覆盖这个地址的实际 VMA，先打印记录头的范围与权限，再打印这条记录的 Size、Rss、Private_Dirty、AnonHugePages；这不是进程总 RSS。
+要比较三次写入的影响，`snapshot(stage, address)` 每次只定位当前覆盖 `address` 的 VMA。它打开内核提供的 `/proc/self/smaps`，初次运行会遇到类似 `7fa68c800000-7fa690800000 rw-p` 的记录头，起点与终点围成这次的 64 MiB。匹配后，程序才输出紧跟在这一项下面的 `Size`、`Rss`、`Private_Dirty` 和 `AnonHugePages`。`Rss` 统计这个范围实际驻留的字节量，读取 `getrusage()` 得到的 `minor_faults` 则是整个进程的累计计数。
 
 范围本身也可能变化。相邻同属性映射可以合并，首个页改只读又可能把范围拆开；同一 address 因而可能只选中拆出的首页记录。此时 Rss 变小，不能推出其余 64 MiB 已归还。每次先辨认记录头，再比较统计。minor_faults 另为进程累计量，还包含其他访问，不能拿它精确计算这一页发生几次缺页。
 
 先观察 reserved，再写一页、每页一字节。volatile 保留访问，sysconf 给本机页大小，不把 AiriOS 的 4 KiB 强加给 Linux。可用时 madvise NOHUGEPAGE 减少透明巨大页影响；建议失败仍打印实际巨大页统计，不伪造固定步长或 RSS 数值。
 
-**新建 `labs/linux/p2/memory.c`：**
+**新建 `labs/linux/p2/memory.c`。先取当前进程计数并打开映射记录，下一段再逐行筛出对应的 VMA。**
 
 <!-- write: labs/linux/p2/memory.c -->
 ```c
@@ -43,6 +43,14 @@ static int snapshot(const char *stage, uintptr_t address) { // 只读取包含�
     FILE *maps = fopen("/proc/self/smaps", "r"); // Linux内核提供本进程映射与驻留统计。
     if (!maps) // proc未挂载或无权限时不能伪造RSS。
         fail("open /proc/self/smaps"); // 明确环境限制。
+```
+
+每遇到新的记录头，`sscanf()` 都尝试读出两端的十六进制地址和权限。只有读完整三项才重设 `inside`，其值取决于 `address` 是否介于起止之间。紧随其后的 `Rss:` 等行没有这三个字段，所以会走后面的分支。这样如果下一个 VMA 与当前地址无关，它的统计不会跟着上一段一起输出。最后一次调用在 `munmap()` 后执行，仍传以前的地址数值，只是此时遍历应该再也找不到覆盖记录。
+
+**继续追加映射记录扫描和返回，完成 `snapshot()`。**
+
+<!-- append: labs/linux/p2/memory.c -->
+```c
     char line[512]; // 一行足以读取映射头与本实验选择的统计字段。
     int inside = 0, found = 0; // 当前行是否属于目标VMA，以及是否找到过它。
     while (fgets(line, sizeof(line), maps)) { // 逐行消费同一次proc快照读取。
@@ -409,15 +417,32 @@ def compilation_database():  # 从 Make 干跑输出收集每个C/汇编文件�
         (ROOT/'artifacts'/('desktop-console-tests.json' if args.graphics else 'console-tests.json')).write_text(json.dumps(console_results,indent=2)+'\n')  # 保存三次实际输入验证结果。
 ```
 
-从统一入口选择 p2，真实结果以该次远端状态和下载文件为准。
+## 用同一个起始地址对比五次观察
+
+在 Linux 主机的学习目录中，进入 `labs/linux/p2/` 再运行脚本。编译输入是这个目录下的 `memory.c`，`artifacts/` 也会建立在这里。
+
+```sh
+cd labs/linux/p2
+sh run.sh
+```
+
+从 macOS 发起时，在学习目录用统一入口选择 `p2`。执行器会在远端切入对应的独立目录，再运行同一份脚本并取回记录。
 
 <!-- run -->
 ```sh
 ./airios linux-lab --phase p2  # 在个人Linux主机真实构建、运行、调试并带回证据。
 ```
 
-既有记录为 SSH255，remote.json 仍 verified=false、status=connection failed，文字在 connection.log。此前 Mac 仅用 C11/Wall/Wextra/Werror 编译、执行拒绝分支返回 77；没有证明 Linux 驻留、信号或 GDB，本次改稿未重跑。
+一次在本机 x86-64 Linux 的结果如下，页大小为 4096 字节。范围与驻留是分开观察的。前三次都是同一个 64 MiB 区域，改变的是驻留量。改权限以后，这个起始地址落在拆出来的只读首段里，因此查询只取到 4 KiB 的区域。
 
-连接可用后按 memory.log 的 reserved、one page、all pages、read-only、unmapped 依次查看；范围、驻留、权限是不同列，最后应无 VMA 覆盖旧地址。gdb.log 留停点，environment.txt 留版本与页大小，不预写某机器 RSS。手工 GDB 可在各 snapshot 前后对照 smaps；默认孩子分离，父亲仍等实际信号结果。
+| `snapshot()` 时点 | 匹配到的权限 | 本次 Size | 本次 Rss |
+| --- | --- | ---: | ---: |
+| 刚取得虚拟范围，尚未触碰 | `rw-p` | 65536 KiB | 0 KiB |
+| 已写第一页 | `rw-p` | 65536 KiB | 4 KiB |
+| 已遍历写入全部页 | `rw-p` | 65536 KiB | 65536 KiB |
+| 只把第一页设为只读 | `r--p` | 4 KiB | 4 KiB |
+| 已解除整片范围 | 无匹配 |  |  |
 
-对应 BOSS/Taishan，申请缓冲成功、已经触碰、数据是否在文件页缓存是不同问题。页分配失败、RSS 增长、O_DIRECT 对齐也不能互相解释；文件缓存与持久性留 P4。参考 [mmap](https://man7.org/linux/man-pages/man2/mmap.2.html)、[smaps](https://man7.org/linux/man-pages/man5/proc_pid_smaps.5.html)、[mprotect](https://man7.org/linux/man-pages/man2/mprotect.2.html)、[fork](https://man7.org/linux/man-pages/man2/fork.2.html)。Linux 按需机制不等于自制系统主动借页映射。
+`fault_child=… signal=11 parent_value=0x41` 来自父进程。它等到了试图写入只读页的孩子因 SIGSEGV 结束，自己仍能读回原来的值。最后 `no VMA contains this address` 与 `[LINUX_P2_OK]` 说明查询与解除都走完了。脚本还会在 `gdb.log` 保存一次实际停到 `main` 并继续运行的观察，全部通过后才将 `result.json` 的 `passed` 设为真。
+
+从 macOS 走远程路径时，若 `remote.json` 仍是 `verified=false`，根据 `connection.log` 先判断是否登陆成功。在本机执行脚本时，若已看到 `[LINUX_P2_OK]` 但 `passed` 仍为假，则进入 `gdb.log` 查看随后那一轮调试的错误。

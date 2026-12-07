@@ -916,7 +916,7 @@
         "tests/unit/vm_test.c": "12b1d22985c02cdea0f81aff4d601cf0af0eb13d004b167f13c24e85763a59ff"
       },
       "commands": [
-        "./airios build  # 构建自有页表内核与镜像。\nPYTHONPATH=scripts python3 - <<'PYVM'  # 原样交给Python，保留引号和寄存器文字。\nimport subprocess  # 使用现有外部命令边界。\nfrom pathlib import Path  # 读取本次串口记录。\nfrom tools import ROOT, make_command  # 实际工程根和选定工具。\nfrom boot import check  # 有界运行当前镜像。\nsubprocess.run(make_command(target='host-test'), check=True)  # 地址转换、共享表和耗尽回滚。\ncheck('normal')  # 实际装CR3并观察CPU页权限。\ntext = (ROOT / 'artifacts/boot-normal/serial.log').read_text()  # 这是本轮新建的日志。\nassert '[VM_DEMO_OK]' in text  # 三种故障与资源恢复必须真的完成。\nfor code in ('0x3', '0x11', '0x0'):  # 每一种预期错误码都须来自PF。\n    assert 'vector=14 error=' + code + ' ' in text  # 边界空格避免前缀误匹配。\nPYVM"
+        "sh -eu <<'SH'  # 构建失败后立即结束本轮操作，不启动旧的 ISO。\n./airios build  # 构建自有页表内核与镜像。\nPYTHONPATH=scripts python3 - <<'PYVM'  # 原样交给Python，保留引号和寄存器文字。\nimport subprocess  # 使用现有外部命令边界。\nfrom pathlib import Path  # 读取本次串口记录。\nfrom tools import ROOT, make_command  # 实际工程根和选定工具。\nfrom boot import check  # 有界运行当前镜像。\nsubprocess.run(make_command(target='host-test'), check=True)  # 地址转换、共享表和耗尽回滚。\ncheck('normal')  # 实际装CR3并观察CPU页权限。\ntext = (ROOT / 'artifacts/boot-normal/serial.log').read_text()  # 这是本轮新建的日志。\nassert '[VM_DEMO_OK]' in text  # 三种故障与资源恢复必须真的完成。\nfor code in ('0x3', '0x11', '0x0'):  # 每一种预期错误码都须来自PF。\n    assert 'vector=14 error=' + code + ' ' in text  # 边界空格避免前缀误匹配。\nPYVM\nSH"
       ]
     },
     {
