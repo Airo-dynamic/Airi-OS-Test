@@ -1,8 +1,8 @@
 # K36 · 让用户 init 持续监督串口 shell
 
-从 K35 继续。现在用户页可以主动归还，失去父进程的孩子也能回收，但 `run sh` 的 shell 一旦退出，整次用户会话仍会收拢并返回内核监控台。本节增加独立的用户 init：它反复 fork、让孩子 exec 成 sh、wait 取得退出状态，再阻塞等待一段时间后重启 shell。监督策略运行在 ring3；内核继续负责进程资源、等待和串口输入的唯一使用者。
+在 K35，输入 `run sh` 可以运行 `memory`，再以 `exit` 回到 `airi>`。现在从同一个内核提示符输入 `run init`。仍会出现 `sh>`，也可以照常运行 `hello`。这次输入 `exit` 后，旧 shell 退出，过一段时间又出现一份新的 `sh>`。启动它们的是同一个仍在运行的用户程序 `init`。
 
-启动后仍先进入熟悉的 `airi>`。输入 `run init` 才进入常驻模式，已有 `run sh` 的退出行为保留。init 管理的 shell 输入 `exit` 后，init 仍活着，下一代 shell 获得新 PID，继续接收命令。本节的 init 只监督一个前台服务，尚无配置化守护进程管理、POSIX 信号或自动开机进入 init。QEMU 的 Ctrl-A X 仍由宿主管理退出，不经过 guest 的按键服务或掉电模型。
+这使串口在 shell 正常退出或一次启动失败后都有机会恢复服务。内核需要让旧 shell 交还 UART 的读取资格，把它的退出状态交给 init，并在规定的节拍后重新唤醒 init。什么时候创建下一代 shell 由用户程序自己决定。下面先看两代 shell 怎样先后接到同一个输入端，再跟着 init 的等待跨过一次退出。
 
 <a id="init-roles"></a>
 ## 三个执行位置各自负责什么
@@ -114,87 +114,21 @@ bool airi_fd_input(const struct airi_fd_table *table, unsigned fd) { // 只比�
 
 更新文件检查 `tests/unit/file_test.c`。先在 FD0 打开 /seed，尝试接入输入必须失败，而原文件仍能读到 a；清表后接入成功，重复接入拒绝；原来的 fork、CLOEXEC 和最后引用释放检查继续保留。这样检查的是被拒绝操作是否保住原文件，而不只看一个布尔值。
 
-<!-- write: tests/unit/file_test.c -->
+<!-- replace: tests/unit/file_test.c -->
+<!-- before -->
 ```c
-#include <airi/file.h> // 与guest相同的文件算法，宿主不访问UART。
-#include <assert.h> // 每条断言验证具体所有权或边界。
-#include <stdio.h> // 宿主只输出最终结果。
-int main(void) { // 独立进程，每次建立干净RAM目录。
-    airi_files_init(); // 与启动一致的只读seed。
-    struct airi_fd_table parent, child; // 两份进程表引用同一全局对象。
-    airi_fd_init(&parent); // stdout/stderr占1和2，槽0可用。
-    assert(airi_fd_open(&parent, "/seed", AIRI_OPEN_WRITE) == -13); // 只读节点不能绕过。
-    assert(airi_fd_open(&parent, "/bad/path", AIRI_OPEN_READ) == -22); // 不假装有目录遍历。
-    long fd = airi_fd_open(&parent, "/seed", AIRI_OPEN_READ); // 第一份独立打开对象。
-    assert(fd == 0); // 最小空编号。
-    long dupped = airi_fd_dup(&parent, (unsigned)fd, true); // 同一对象的第二表项。
-    assert(dupped == 3 && airi_files_open_count() == 1); // dup不新建全局对象。
-    airi_fd_clone(&child, &parent); // fork复制表项、增加引用。
-    char data[16] = {0}; // 核对实际返回的文件字节。
-    assert(airi_fd_read(&child, 0, data, 2, false, 0) == 2 && !airi_memcmp(data, "ab", 2)); // 子先消费ab。
-    airi_fd_close_all(&child, true); // 成功exec只关其CLOEXEC项。
-    assert(airi_fd_read(&child, 3, data, 1, false, 0) == -9); // 关闭不影响父同号。
-    assert(airi_fd_read(&parent, 3, data, 2, false, 0) == 2 && !airi_memcmp(data, "cd", 2)); // 父dup看到共享偏移。
-    assert(airi_fd_read(&child, 0, data, 8, true, 0) == 6); // pread读6字节，不改变偏移4。
-    assert(airi_fd_read(&child, 0, data, 2, false, 0) == 2 && !airi_memcmp(data, "ef", 2)); // 普通读继续4。
-    airi_fd_close_all(&child, false); // 子退出释放其余引用。
-    airi_fd_close_all(&parent, false); // 最后引用归还全局对象。
-    assert(!airi_files_open_count()); // 不遗留只增不减的引用。
-    airi_fd_init(&parent); // 新会话不清除文件内容。
-    fd = airi_fd_open(&parent, "/notes", 15); // 读写+创建+清空。
-    assert(fd == 0); // 编号复用。
-    assert(airi_fd_write(&parent, 0, "abcdef", 6, false, 0) == 6); // 初始内容。
-    assert(airi_fd_write(&parent, 0, "X", 1, true, 1023) == 1); // 显式定位使中间成为洞。
-    assert(airi_fd_write(&parent, 0, "Z", 1, true, 1024) == -28); // 容量满错误。
-    assert(airi_fd_read(&parent, 0, data, 16, true, 10) == 16); // 洞可见为零。
-    for (unsigned i = 0; i < sizeof(data); ++i) // 所有字节必须被明确初始化。
-        assert(data[i] == 0); // 不泄漏旧内容。
-    while (airi_fd_dup(&parent, 0, false) >= 0) {} // 填满进程表，多个表项仍只用一个对象。
-    assert(airi_fd_open(&parent, "/notes", 11) == -24); // 表满时TRUNCATE必须尚未执行。
-    assert(airi_fd_read(&parent, 0, data, 6, true, 0) == 6 && !airi_memcmp(data, "abcdef", 6)); // 失败open未清旧内容。
-    airi_fd_close_all(&parent, false); // 释放所有共享引用。
-    assert(!airi_files_open_count()); // 同一对象不会被过早或重复回收。
-    struct airi_fd_table tables[2]; // 两个进程可耗尽全局24个对象。
-    airi_fd_init(&tables[0]); // 每个进程还有十四个空FD。
-    airi_fd_init(&tables[1]); // 全局容量与单进程上限不同。
-    for (unsigned i = 0; i < 24; ++i) // 第一表开14份，第二表开10份。
-        assert(airi_fd_open(&tables[i < 14 ? 0 : 1], "/seed", AIRI_OPEN_READ) >= 0); // 每次open得到独立对象。
-    assert(airi_fd_open(&tables[1], "/notes", 11) == -23); // 还有FD但没有打开对象，不能truncate。
-    airi_fd_close_all(&tables[0], false); // 清全局引用的一部分。
-    airi_fd_close_all(&tables[1], false); // 清剩余部分。
-    assert(!airi_files_open_count()); // 所有槽均可再次复用。
-    airi_fd_init(&parent); // 继续用同一文件系统测试管道资源，不重置已有状态。
-    unsigned ends[2] = {77, 88}; // 创建失败必须保留输出身份。
-    assert(!airi_fd_pipe(&parent, ends, true) && ends[0] == 0 && ends[1] == 3); // 两个最低空FD。
-    assert(airi_fd_ready(&parent, 0) == 0 && airi_fd_ready(&parent, 3) == AIRI_READY_WRITE); // 空管道的双端条件不同。
-    assert(airi_fd_read(&parent, 0, data, 1, false, 0) == -11); // 有写者时空读不是EOF。
-    char input[100], output[100]; // 模式覆盖整个环并越过容量。
-    for (unsigned i = 0; i < sizeof(input); ++i) // 每个位置有明确值。
-        input[i] = (char)i; // 可检查FIFO和回绕。
-    assert(airi_fd_write(&parent, 3, input, 100, false, 0) == 64); // 容量边界产生短写。
-    assert(airi_fd_write(&parent, 3, input, 1, false, 0) == -11 && airi_fd_ready(&parent, 3) == 0); // 满流形成背压。
-    assert(airi_fd_read(&parent, 0, output, 10, false, 0) == 10 && !airi_memcmp(output, input, 10)); // 先释放一段空间。
-    assert(airi_fd_write(&parent, 3, input, 10, false, 0) == 10); // 新数据跨环尾。
-    assert(airi_fd_read(&parent, 0, output, 100, false, 0) == 64 && !airi_memcmp(output, input + 10, 54) && !airi_memcmp(output + 54, input, 10)); // 完整FIFO次序不被回绕改变。
-    airi_fd_clone(&child, &parent); // fork后端点存在直到最后共享引用消失。
-    assert(!airi_fd_close(&parent, 3) && airi_fd_read(&parent, 0, data, 1, false, 0) == -11); // 子仍持写端，不能提前EOF。
-    assert(!airi_fd_close(&child, 3) && airi_fd_ready(&parent, 0) == (AIRI_READY_READ | AIRI_READY_HUP)); // 最后写引用消失才HUP。
-    assert(airi_fd_read(&parent, 0, data, 1, false, 0) == 0); // 排空后真正EOF。
-    airi_fd_close_all(&child, false); // 关闭子读端引用，不破坏父。
-    airi_fd_close_all(&parent, false); // 最后读端结束，缓冲可复用。
-    assert(!airi_files_open_count()); // 两端对象全部归还。
-    airi_fd_init(&parent); // 新会话再建新管道。
-    assert(!airi_fd_pipe(&parent, ends, true)); // 旧流字节必须清零丢弃。
-    assert(!airi_fd_close(&parent, ends[0])); // 不再存在任何读者。
-    assert(airi_fd_write(&parent, ends[1], input, 1, false, 0) == -32 && airi_fd_ready(&parent, ends[1]) == AIRI_READY_ERROR); // 写端收到EPIPE和错误就绪。
-    assert(airi_fd_write(&parent, ends[1], NULL, 0, false, 0) == 0); // 零长度不访问buffer，也不等待对端。
-    airi_fd_close_all(&parent, false); // 回收断流。
-    airi_fd_init(&parent); // 四个流总共八个端点，小于本进程FD容量。
-    for (unsigned i = 0; i < 4; ++i) // 填满独立管道池。
-        assert(!airi_fd_pipe(&parent, ends, true)); // 每次两个端点完整成功。
-    ends[0] = 77; ends[1] = 88; // 失败输出哨兵。
-    assert(airi_fd_pipe(&parent, ends, true) == -28 && ends[0] == 77 && ends[1] == 88 && airi_files_open_count() == 8); // 第五条失败不泄漏半个FD或对象。
-    airi_fd_close_all(&parent, false); // 扫描全部表项，端点池也全部回收。
+    assert(!airi_files_open_count()); // 后续程序可继续创建流。
+    airi_fd_init(&parent); airi_fd_attach_input(&parent); // 只给新shell根接入固定输入。
+    assert(airi_fd_input(&parent,0) && parent.entries[0].cloexec); // FD0与输出对象身份不同，exec时必须撤销。
+    airi_fd_clone(&child,&parent); // fork增加输入对象引用，但不复制设备。
+    airi_fd_close_all(&child,true); // 成功exec只关闭CLOEXEC输入，保留stdout/stderr。
+    assert(!airi_fd_input(&child,0) && airi_fd_input(&parent,0)); // 子撤销不影响父shell继续读。
+    airi_fd_close_all(&child,false); airi_fd_close_all(&parent,false); // 最后输入引用释放不能清空固定对象配置。
+    airi_fd_init(&parent); airi_fd_attach_input(&parent); // 再次启动shell可重新使用相同输入对象。
+    assert(airi_fd_input(&parent,0)); airi_fd_close_all(&parent,false); // 重复会话完整回收。
+```
+<!-- after -->
+```c
     assert(!airi_files_open_count()); // 后续程序可继续创建流。
     airi_fd_init(&parent); // 新表的FD0可先被普通文件占用。
     assert(airi_fd_open(&parent, "/seed", AIRI_OPEN_READ) == 0); // 明确占住FD0，不改变其他表项。
@@ -211,9 +145,6 @@ int main(void) { // 独立进程，每次建立干净RAM目录。
     airi_fd_close_all(&child,false); airi_fd_close_all(&parent,false); // 最后输入引用释放不能清空固定对象配置。
     airi_fd_init(&parent); assert(airi_fd_attach_input(&parent)); // 再次启动shell可重新使用相同输入对象。
     assert(airi_fd_input(&parent,0)); airi_fd_close_all(&parent,false); // 重复会话完整回收。
-    puts("PASS RAM files/pipes: offsets, fork/exec references, sparse zero, short I/O, FIFO wrap, endpoint lifetime, exhaustion"); // 全部边界通过才发布。
-    return 0; // 宿主测试成功。
-}
 ```
 
 <a id="init-sleep"></a>
@@ -769,9 +700,7 @@ airi_init_elf_end: /* 文件右端。 */
 [INIT_RESTART] delay_elapsed=1
 ```
 
-新建 `scripts/init_test.py`。它启动自己的测试 VM，真实连接 UART，命令进入 ring3 init，再驱动十二代 shell，每代都运行 hello，前十一代执行 logout。十二超过八个进程槽，能检查父 wait 后持续复用；全部新 shell 的父 PID 必须相同，而 shell PID 必须不同。检查还拒绝监督者自身的 USER_EXIT，避免把“父已退出、孤儿 shell 仍活着”误当监督成功。
-
-每次请求只匹配该请求之后的完整记录，仍有超时和 finally 清理。最后一代保留服务，由宿主终止测试 VM；结果中的 harness_stopped_vm 明确记录这件事，不能将它写成 guest 关机或物理掉电。QEMU 存活只是一项附加条件，成功还需要十二代真实执行、退出状态、重启截止与父子关系共同成立。
+**新建 `scripts/init_test.py`，先建立实际的串口会话。** 它与 K33 的 shell 脚本各自拥有测试磁盘、QMP 和 UART 端点。连接 UART 后通过 QMP 继续 CPU，后面的观察才可以从本次启动的第一批输出开始。
 
 <!-- write: scripts/init_test.py -->
 ```python
@@ -806,6 +735,12 @@ def check_init(): # 默认串口主线，不读取frontend或字体。
                     time.sleep(.05) # 给QEMU建立端点的机会。
                 wire=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM); wire.connect(str(uart)); wire.setblocking(False) # 接收端在CPU之前准备好。
                 qmp_execute(qmp,'cont') # 真实继续CPU。
+```
+
+**在同一 `try` 中追加读取、等候和监督者身份查找。** 脚本从 UART 读取完整行并写入 `serial.log`。等到内核完成启动才输入 `run init`，再用 `[INIT_SESSION]` 和 `[INIT_START]` 确认内核登记与用户执行都已发生。在这次实际运行里监督者是 PID 29，下面的循环将用这个值核对每次 fork。
+
+<!-- append: scripts/init_test.py -->
+```python
                 def output(): # 即使失败也保留已到达的日志。
                     while True: # 取到本轮暂时没有更多字节。
                         try: chunk=wire.recv(4096) # 流不保证一行一次到齐。
@@ -829,6 +764,12 @@ def check_init(): # 默认串口主线，不读取frontend或字体。
                 supervisor=re.search(r'\[INIT_SESSION\] pid=(\d+) uart=exclusive',text) # 内核记录真实根身份，不假设PID1。
                 assert supervisor # 该模式必须明确建立监督身份。
                 pid=supervisor.group(1); shells=[]; offset=text.index('[INIT_START]') # 只看本模式之后的shell。
+```
+
+**追加十二代 shell 以及最后的清理。** 测试用本次 `[EXEC_COMMIT] program=sh` 的实际 PID 确认新映像，再输入 `hello` 验证它能读串口。前十一代接着输入实际命令 `exit`，并核对原监督者确实登记了一百个节拍的等待。第十二代仍保留在会话中，由主机最后关闭测试用 QEMU。若程序始终停在某代提示符之前，日志能区分旧 shell 未退出、监督者未醒和新 shell 未接到输入。
+
+<!-- append: scripts/init_test.py -->
+```python
                 for generation in range(12): # 超过八槽表容量，不能靠结束launch统一清理。
                     text=wait('[EXEC_COMMIT] ',offset) # 每代shell都必须成功替换成独立ELF。
                     matches=list(re.finditer(r'\[EXEC_COMMIT\] pid=(\d+) program=sh ',text[offset:])) # 只取当前代的真实sh提交。

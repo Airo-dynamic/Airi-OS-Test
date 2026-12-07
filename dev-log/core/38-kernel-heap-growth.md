@@ -1,8 +1,8 @@
 # K38 · 给内核对象堆接入新页面，并区分缓存与活对象
 
-从 K37 继续。用户已有 4 MiB 数据容量，但内核对象仍只能从 K17 的 64 KiB 固定范围中取得。较大的服务缓冲区会让 `airi_kmalloc` 失败。本节保留旧对象的地址与内容，空间不足时向页池申请新页面，映射在堆尾，再把新范围交给对象分配器。
+K37 的 `capacity` 已能为一个用户进程使用 4 MiB 数据页。内核自己的小对象堆却仍只有 64 KiB。K17 用它分配几个几十到几百字节的对象毫无问题，换成接近 1 MiB 的缓冲就会失败。现在普通镜像开机时先借出 32 字节的对象 `guard`，在它还活着时请求接近 1 MiB 的大对象。堆需要向后扩展，同时原地址上的最后一个字节仍须是原先写进去的 `0x5a`。
 
-初始和每批新增范围均为 64 KiB，最多十六批，即 1 MiB。对象 free 后空间回到堆，映射页面保留作为缓存。启动演示会实际增长到上限，所以本节启动后的 mem 显示 1 MiB；扩展机制本身只在申请找不到足够空闲块时增加页面。单核、内核不可抢占与 IRQ 不分配的约定保持，不引入并发分配器、自动收缩、slab 或完整 malloc ABI。
+运行后在 `airi>` 输入 `mem`，会看到对象已经还完，堆仍保有 1 MiB 映射。这些空闲页留给下一次内核对象分配，尚未返回物理页池。下面先接好一个连续的新区域，再看页池、页表和堆分别在什么时刻交出所有权，最后用会话前后的计数辨认堆保留的空闲页与实际未归还的对象。
 
 <a id="heap-extend-chain"></a>
 ## 尾部空闲块可以延长，活对象不能被扩容改变
@@ -39,7 +39,7 @@ size_t airi_heap_free_bytes(const struct airi_heap *heap); // 空闲 payload 字
 #endif // 结束包含保护。
 ```
 
-更新 `kernel/mm/heap.c`。在 init 与 alloc 之间加入 extend 和 used 查询，其余分割、首次适配、精确起点归还与合并逻辑保持 K17。所有扩展检查失败都不修改旧链，也不会访问传入的新范围；成功后，新范围已经属于块链，调用者不能再单独解除它的映射。
+**按以下各段更新 `kernel/mm/heap.c`。** 先写块头和原有初始化。堆在一片连续、已映射的内核虚拟地址上开始，首个 32 字节用作块头。第一次初始化时块头指向其后的全部空闲容量。
 
 <!-- write: kernel/mm/heap.c -->
 ```c
@@ -60,6 +60,12 @@ bool airi_heap_init(struct airi_heap *heap, void *base, size_t bytes) { // 调�
     *heap->first = (struct airi_heap_block){bytes - sizeof(*heap->first), NULL, true}; // 初始只有一个完整空闲块。
     return true; // 仍未向任何对象借出空间。
 }
+```
+
+**追加 `airi_heap_extend()` 和活对象计数。** 若旧区域为 65536 字节，调用者交来的 `tail` 必须正好在原起点后 65536 字节处。新区域已经完整映射，下面才会接入块链。旧末块空闲时延长它，仍被借用时则保留它的容量，并在新区域起点写一份独立空闲块头。`airi_heap_used_bytes()` 遍历同一条链，只累计处于已借出状态的对齐容量。
+
+<!-- append: kernel/mm/heap.c -->
+```c
 bool airi_heap_extend(struct airi_heap *heap, void *tail, size_t bytes) { // 只接入已经拥有且连续的新backing，不执行映射。
     if (!heap || !heap->first || !tail || bytes < sizeof(struct airi_heap_block) + 16 || bytes % 16 || heap->bytes > UINTPTR_MAX - (uintptr_t)heap->base) // 先核对对象与旧右端，再读取块链。
         return false; // 失败不修改已存在的对象或块头。
@@ -87,6 +93,12 @@ size_t airi_heap_used_bytes(const struct airi_heap *heap) { // 资源核对只�
                 bytes += block->bytes; // 包含对象实际取得的对齐容量，不是原请求长度。
     return bytes; // 元数据块头与物理backing另有所有者。
 }
+```
+
+**追加原有分配与归还流程。** 扩展完成后，`airi_heap_alloc()` 会从旧起点再次顺着链找一块够大的空间。释放时同一条链可以把原范围和新范围上的相邻空闲块合并。合并释放的是块头和对象容量，底下的虚拟映射仍由堆持有。
+
+<!-- append: kernel/mm/heap.c -->
+```c
 void *airi_heap_alloc(struct airi_heap *heap, size_t bytes) { // 首次适配按地址顺序寻找能放下对象的空闲块。
     if (!heap || !heap->first || !bytes || bytes > SIZE_MAX - 15) // 拒绝零长度和对齐加法溢出。
         return NULL; // 失败不改变块链。
@@ -499,7 +511,7 @@ launch 的初始 ELF 准备失败后，用同一次前后快照的缓存规则�
 
 主机检查继续用同一份heap.c，arena模拟已经映射的连续内存。原先2000步交错分配/归还保留；它们结束并归还全部对象后，检查从arena前512字节重新开始：占满480字节payload，扩展第二段，再从新段申请400字节。原对象与新对象都写入不同字节，以核对拒绝有洞、过短、未对齐和溢出范围后内容未变。
 
-两对象归还后扩展空末块，应该只有一个块头；再次占满并扩展，则应出现独立新末块。随后归还，整个arena仍能合并成一块。资源快照夹具还分别演示正常缓存增长、堆外页面未归还、活对象未归还三种情况。更新 `tests/unit/heap_test.c`。这些宿主检查验证对象算法，真实映射与访问另由guest演示完成。
+两对象归还后扩展空末块，应该只有一个块头；再次占满并扩展，则应出现独立新末块。下面先恢复 `tests/unit/heap_test.c` 里原来的单段堆检查。前三个对象依次借出 80、128 和 32 字节，前两个归还后能提供 208 字节的新对象，第三个尾部的 `0x5a` 从未改动。之后继续之前的交替分配和释放，直到所有对象都归还。
 
 <!-- write: tests/unit/heap_test.c -->
 ```c
@@ -558,6 +570,12 @@ int main(void) { // 独立验证对象生命周期和碎片回收。
     for (unsigned n = 0; n < 16; ++n) // 释放最后留下的活对象。
         assert(airi_heap_free(&heap, items[n].pointer)); // NULL槽也明确允许。
     assert(airi_heap_free_bytes(&heap) == initial); // 不留下隐藏块头碎片或借用泄漏。
+```
+
+**追加扩展和原对象校验。** 在已经没有活对象时，用同一数组的前 512 字节重新初始化。先借足 480 字节，后扩展相邻的 512 字节并借出另一个 400 字节对象。试过多种错误扩展，两个对象合计仍为 880 字节，逐字节检查原内容也相同。全部归还后，下面再分别检查空末块延长和已借出末块之后增加块头。
+
+<!-- append: tests/unit/heap_test.c -->
+```c
     assert(airi_heap_init(&heap, arena, 512)); // 所有旧对象已归还，重新用同一arena前512字节建立小堆。
     uint8_t *held = airi_heap_alloc(&heap, 480); // 占满末块，使扩展走新增块头分支。
     assert(held && airi_heap_used_bytes(&heap) == 480); // 活payload不含32字节块头。
@@ -582,6 +600,12 @@ int main(void) { // 独立验证对象生命周期和碎片回收。
     assert(held && airi_heap_extend(&heap, arena + 2048, 2048)); // 已借出尾块仍走独立新块分支。
     assert(airi_heap_used_bytes(&heap) == 2016 && airi_heap_free_bytes(&heap) == 2016); // 旧对象容量不会随backing增加。
     assert(airi_heap_free(&heap, held) && airi_heap_free_bytes(&heap) == sizeof(arena) - 32); // 最后恢复一个完整空闲块。
+```
+
+**追加会话前后的资源核对。** 物理页池从 100 减到 84，堆则增加 65536 字节，正好接过这十六页。两份快照的用量应等价。再制造两个不同的变化：池里少了额外一页，或者堆的活容量从 16 增到 32。结果都应不等价，分别指向两处归还遗漏。
+
+<!-- append: tests/unit/heap_test.c -->
+```c
     struct airi_memory_stats before = {.pages_free=100, .heap_bytes=65536, .heap_used=16}; // 已有一个活对象的资源快照。
     struct airi_memory_stats after = {.pages_free=84, .heap_bytes=131072, .heap_used=16}; // 十六个页仅从页池转入堆缓存。
     assert(airi_memory_same_usage(&before, &after)); // 空闲缓存增长不会冒充对象泄漏。
@@ -681,5 +705,5 @@ mem查询应显示`kernel heap: bytes=1048576 free_payload=1048544`。页池空�
 
 超出堆上限的申请只返回NULL，已经借出的guard与large不会移动。指针不是当前活对象的起点、对象已经归还或输入长度无效时，接口仍按K17拒绝。内核调用者仍负责结束全部借用后再free；本节没有为旧指针增加代数或引用计数。
 
-Linux对照继续使用L02的映射、RSS和触页观察。AiriOS这里按批立即映射并保留backing，用户层的Linux malloc、线程缓存与内核slab也各有不同策略；不能把这套计数直接当作Linux的RSS含义。个人Linux实验仍未验证。下一步继续把正式启动策略与设备服务从当前教学启动路径中分开。
+本轮手动查询 `mem` 得到 `bytes=1048576 free_payload=1048544`，相差的 32 字节是合并后留下的一个块头。接着进入 `run sh` 执行 `capacity`，用户程序仍完成四轮满预算并正常退出。L02 的驻留统计来自 Linux 用户内存按需建立的映射，本章这个固定数值来自内核已经取得并留在堆里的页面。下一章会将启动所需的初始堆和这次大对象演示分开。
 

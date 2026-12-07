@@ -1,8 +1,8 @@
 # K35 · 归还用户页，并让下一次申请复用空洞
 
-从 K34 继续。孤儿退出后已经能及时释放资源，但一个一直不退出的服务器仍只能用 `airi_alloc` 增加用户页；六十四页预算很快就会耗尽。这里先建立完整页的释放与地址复用，让同一个进程反复申请、使用、归还内存。对象级 malloc、C++ 分配器和更大的内存预算留在后面接入。
+K34 的进程退出后，内核可以在另一份栈上归还它的页面。一个继续服务的进程也会用完自己的缓冲，应该能在退出之前交还这些页。本章在 `sh>` 输入 `memory`，让同一进程反复申请、写入并释放缓冲。第一次观察从 `airi_alloc(8192)` 开始：程序取得连续两页，只交还第二页。随后只要保留第一和第三页，那么新的两页请求就得另找位置；交还第三页后，两页相邻空洞才可以容纳它。
 
-本节增加 `airi_release(address, bytes)`。它只解除动态范围中的一到四个完整页，允许释放原申请范围中的部分页，也允许释放相邻申请形成的连续已映射页。内核记录页的 VA、PA 和权限，不记录 malloc 对象，所以调用者给的是页面范围，不是任意对象地址。地址与长度都必须按 4096 对齐；失败时整段原映射保持。已有程序不调用它时，exit 仍会清理剩余页面。
+新增的 `airi_release(address, bytes)` 接收虚拟起点和字节长度，可以交还动态范围中已经映射的一到四个连续页。用户需要按每页 4096 字节对齐填写两个参数，内核根据进程实际拥有的物理页执行。要是请求中最后一页不存在，前面仍有效的页也必须保留。未交还的页面仍由进程退出时收拢。
 
 <a id="release-order"></a>
 ## 先检查整段，再断开映射和归还物理页
@@ -419,7 +419,7 @@ long airi_release(void *address, size_t bytes) { // 调用后用户不能继续�
 <a id="release-workload"></a>
 ## 反复复用地址，并故意访问已解除的页
 
-新建 `labs/airios/memory.c`。每轮按前面的 A/B/C/tail/joined 顺序运行，用 `uintptr_t` 对虚拟地址数值作布局比较。程序给不同范围填入不同字节，检查邻居保持、新申请页全部清零。中间特意请求一个末页未映射的四页范围，确认失败后前面的有效页仍能读取；再检查未对齐、零长度、超大长度、初始栈和重复释放都被拒绝。
+新建 `labs/airios/memory.c`。在 `reuse_round()` 中，变量 `a` 取得两页，`b`、`c` 各取得后面一页。用 `uintptr_t` 把指针变成虚拟地址数值，便能检查这些独立申请在地址上的关系。接着分别给它们填入 `0xa1`、`0xb2`、`0xc3`。从 `a` 的第二页请求释放四页，最后一页恰好超过 `c`，应当得到 `-22`，且前面的三种填充值还在。
 
 连续一百二十八轮累计申请远超过六十四页，但每轮都在当前进程内归还。若只更新记录而没有归还物理页，或留下了无法复用的所有权项，后续申请就会失败。
 
@@ -448,6 +448,12 @@ static int reuse_round(void) { // 每轮保持同一个进程地址空间，只�
         return 124; // 内核不能接受任意自有RW页的释放。
     if (airi_release(a + 4096, 16384) != -22 || a[4096] != 0xa1 || b[0] != 0xb2 || c[0] != 0xc3) // 范围末页未映射，前面三页也必须保持。
         return 125; // 验证整段先检查再提交。
+```
+
+**追加地址复用过程，闭合 `reuse_round()`。** `a` 位于 `0x10000000` 时，先交还 `0x10001000`。新请求要两页，只能在 `c` 后面的 `0x10004000` 取得 `tail`。再交还 `b` 所在的 `0x10002000`，下一次两页申请 `joined` 就会回到 `0x10001000`。它的 8192 字节都应为零，验证内核重新提供的页面已经过清理。
+
+<!-- append: labs/airios/memory.c -->
+```c
     if (airi_release(a + 4096, 4096)) // 只释放a的第二页，第一页面向用户仍有效。
         return 126; // 页面接口允许完整页子范围。
     unsigned char *tail = airi_alloc(8192); // 单页洞容不下两页，须越过仍持有的b和c。
@@ -469,6 +475,12 @@ static int reuse_round(void) { // 每轮保持同一个进程地址空间，只�
         return 133; // 下一轮仍从同一低地址空洞开始。
     return 0; // 当前进程还活着，页资源已在本轮归还。
 }
+```
+
+**追加入口和一次真实页故障。** 连续 128 轮都在同一个进程内执行。最后单独申请一页写入 42，再创建孩子。孩子解除的是自己页表中同一虚拟地址上的那份映射，随后的 `volatile` 读取会触发页故障。父进程等到孩子的故障退出码 `-142` 后，仍应能从自己的页读出 42，再通过一次释放结束程序。
+
+<!-- append: labs/airios/memory.c -->
+```c
 int main(void) { // 测试的返回码由用户shell的wait报告。
     for (unsigned i = 0; i < 128; ++i) { // 累计分配远超每进程六十四页上限。
         int error = reuse_round(); // 多次页面创建与解除都在同一地址空间。
@@ -526,98 +538,34 @@ airi_memory_elf_end: /* 文件右端。 */
 
 更新 `scripts/shell_test.py`，在 orphans 前运行 memory，并核对新的用户成功标记。原来的二十四轮孤儿回收、慢设备、坏 exec、长行和返回监控台检查继续保留；整个脚本仍只对本次请求之后的串口记录作判断。
 
-<!-- write: scripts/shell_test.py -->
+<!-- replace: scripts/shell_test.py -->
+<!-- before -->
 ```python
-"""Drive the actual ring-3 shell through UART and observe a complete I/O path.""" # 不把宿主脚本当用户shell。
-import json # 记录本轮真实结果。
-from pathlib import Path # 短控制端点。
-import re # 按实际PID关联等待和进展。
-import socket # QEMU的UART双向字节流。
-import subprocess # 只管理本测试子进程。
-import tempfile # 避免UNIX路径长度上限。
-import time # 单调总截止。
-from boot import command, qmp_execute # 固定硬件与真实限速。
-from tools import ROOT # 不依赖调用目录。
-def check_shell(): # 默认串口主线，不读取frontend或字体。
-    work=ROOT/'artifacts/shell-normal'; work.mkdir(parents=True,exist_ok=True) # 本测试独占目录。
-    result_path=work/'result.json'; result_path.write_text('{"passed":false}\n') # 旧成功立即撤销。
-    disk=work/'disk.raw' # 仅测试盘可重置，不动交互run的正式实验盘。
-    if disk.is_symlink() or (disk.exists() and (not disk.is_file() or disk.stat().st_size!=8*1024*1024)): # 未知对象不替换。
-        raise RuntimeError('Invalid shell-test disk') # 保留异常路径供检查。
-    disk.unlink(missing_ok=True) # 下一command排他创建空盘。
-    with tempfile.TemporaryDirectory(prefix='airios-sh-',dir='/tmp') as directory: # 本次端点随测试销毁。
-        qmp=Path(directory)/'qmp.sock'; uart=Path(directory)/'uart.sock' # 控制与设备分开。
-        cmd=command('normal',work); cmd[cmd.index('-serial')+1]=f'unix:{uart},server=on,wait=off' # 实际UART而非内存注入。
-        cmd+=['-S','-qmp',f'unix:{qmp},server=on,wait=off'] # 连接UART后才继续CPU。
-        (work/'command.json').write_text(json.dumps(cmd,indent=2)+'\n') # 固定本次QEMU参数。
-        with (work/'qemu.log').open('w') as errors: # QEMU诊断单独保存。
-            process=subprocess.Popen(cmd,stdout=errors,stderr=errors); wire=None; data=bytearray() # 保留真实累积字节。
-            try: # 任何失败都回收自己的QEMU。
-                deadline=time.monotonic()+10 # 等待端点不能无限。
-                while not uart.exists(): # CPU还未开始启动。
-                    if process.poll() is not None or time.monotonic()>deadline: raise RuntimeError('Shell UART unavailable') # 明确失败。
-                    time.sleep(.05) # 给QEMU建立端点的机会。
-                wire=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM); wire.connect(str(uart)); wire.setblocking(False) # 接收端在CPU之前准备好。
-                qmp_execute(qmp,'cont') # 真实继续CPU。
-                def output(): # 即使失败也保留已到达的日志。
-                    while True: # 取到本轮暂时没有更多字节。
-                        try: chunk=wire.recv(4096) # 流不保证一行一次到齐。
-                        except BlockingIOError: break # 没字节不是EOF。
-                        if not chunk: break # 进程状态由wait检查。
-                        data.extend(chunk) # 保持串口真实顺序。
-                    (work/'serial.log').write_bytes(data) # 及时落证据。
-                    return data.decode(errors='replace') # 诊断不因单个字节丢失。
-                def wait(marker,offset=0): # 只接受当前请求后已完整结束的记录。
-                    end=time.monotonic()+35 # 每个操作有界。
-                    while time.monotonic()<end: # 不重置超时预算。
-                        text=output(); tail=text[offset:] # 旧启动输出不能满足新请求。
-                        for line in tail.splitlines(keepends=True): # 半行不能被当成功。
-                            record=line.removeprefix('airi> ').removesuffix('\n').removesuffix('\r') # 只移除已知提示符。
-                            if line.endswith('\n') and (record==marker or (marker.endswith(' ') and record.startswith(marker))): return text # 明确完整记录。
-                        if '[AIRI_PANIC]' in tail or process.poll() is not None: raise RuntimeError(f'Shell failed before {marker}') # 不把QEMU存活当成功。
-                        time.sleep(.02) # 给真实设备与CPU推进。
-                    raise RuntimeError(f'Shell timeout: {marker}; see {work}/serial.log') # 可定位失败证据。
-                text=wait('[AIRI_P5_READY] ') # 完整内核启动后再进入用户shell。
-                wire.sendall(b'run sh\n'); text=wait('[USER_SHELL_PROMPT]',len(text)) # 真正进入用户态shell。
-                limits={'device':'airi-disk','bps':0,'bps_rd':0,'bps_wr':0,'iops':1,'iops_rd':0,'iops_wr':0} # 让物理完成晚于父等待。
-                qmp_execute(qmp,'block_set_io_throttle',limits); (work/'throttle.json').write_text(json.dumps(limits)+'\n') # QMP接受后才记录。
-                offset=len(text); wire.sendall(b'demo\n'); text=wait('[SHELL_COMMAND_DONE] name=demo code=0',offset) # 命令由shell解析、fork/exec/wait。
-                tail=text[offset:]; match=re.search(r'\[USER_ALLOC\] pid=(\d+) ',tail) # 从实际新程序分配记录取得PID。
-                assert match and '[PIPELINE_USER_OK]' in tail and '[EXEC_COMMIT]' in tail # 不用宿主复制或预期字符串替代运行。
-                pid=match.group(1); progress=tail.index('[PIPELINE_OTHER_PROGRESS]'); blocked=False # 验证另一个用户在同一次CQ等待期间推进。
-                for registered in re.finditer(r'\[WAIT_REGISTER\] pid='+pid+r' operation=cq\r?\n',tail): # 只匹配演示父进程。
-                    wake=tail.find('[WAIT_WAKE] pid='+pid+' result=0\r\n',registered.end()) # 同PID真实结果交付。
-                    blocked|=registered.start()<progress<wake # 不固定猜用户PID或时序。
-                assert blocked and 'phase=start' in tail and 'phase=complete' in tail # 实际设备请求和完成均可见。
-                qmp_execute(qmp,'block_set_io_throttle',dict(limits,iops=0)) # 后续同步日志不继承慢设备测试预算。
-                for request,marker in [('storage','[STORAGE_USER_OK]'),('recover','[RECOVERY_USER_OK]'),('files','[FILES_USER_OK]'),('missing','exec failed: -2'),('broken','exec failed: -8'),('hello','[ELF_USER_OK]')]: # 正常、坏名字、坏ELF后仍可运行。
-                    offset=len(text); wire.sendall((request+'\n').encode()); text=wait('[SHELL_COMMAND_DONE] name='+request+' ',offset) # 完整孩子退出才开始下一条。
+                    assert marker in text[offset:] # 必须来自本条命令。
+                offset=len(text); wire.sendall(b'orphans\n'); text=wait('[SHELL_COMMAND_DONE] name=orphans code=0',offset) # 同一用户shell持续服务，不靠返回monitor收拢孙进程。
+```
+<!-- after -->
+```python
                     assert marker in text[offset:] # 必须来自本条命令。
                 offset=len(text); wire.sendall(b'memory\n'); text=wait('[SHELL_COMMAND_DONE] name=memory code=0',offset) # 同一地址空间内归还并复用，不靠exit恢复内存。
                 assert '[USER_MEMORY_REUSE_OK] rounds=128 holes=first-fit zeroed=1 invalid=unchanged' in text[offset:] # 新旧对象内容和失败原子性都由用户实际核对。
                 offset=len(text); wire.sendall(b'orphans\n'); text=wait('[SHELL_COMMAND_DONE] name=orphans code=0',offset) # 同一用户shell持续服务，不靠返回monitor收拢孙进程。
-                orphan_output=text[offset:] # 只核对本条命令的身份记录。
-                assert '[ORPHAN_USER_OK] rounds=24 live=12 zombie=12 session=alive' in orphan_output # 超过八槽容量仍能连续fork。
-                assert len(re.findall(r'\[ORPHAN_REAP\] pid=\d+ released=1',orphan_output))==24 # 不是launch收尾清空表冒充托管。
-                assert len(re.findall(r'\[ORPHAN_ADOPT\].*finished=1',orphan_output))==12 # 先成为僵尸再失去父的路径实际运行。
-                assert len(re.findall(r'\[ORPHAN_EXIT\]',orphan_output))==12 # 活孤儿放行后正常退出。
-                offset=len(text); wire.sendall(b'programs\n'); text=wait('[USER_SHELL_PROMPT]',offset) # 用户查询来自真实注册目录。
-                assert 'demo\r\n' in text[offset:] and 'async-reset\r\n' in text[offset:] # 不是内核监控台的静态帮助。
-                offset=len(text); wire.sendall(b'x'*80+b'\n'); text=wait('[USER_SHELL_PROMPT]',offset) # 过长行必须整体丢弃。
-                assert 'line too long; discarded' in text[offset:] and '[FORK]' not in text[offset:] # 不执行截断前缀。
-                offset=len(text); wire.sendall(b'hellx\x7fo\r\n'); text=wait('[SHELL_COMMAND_DONE] name=hello code=0',offset) # 退格修正与CRLF真正走用户输入。
-                offset=len(text); wire.sendall(b'exit\n'); text=wait('[CONSOLE_UPDATE] view=0 commands=1 page=0',offset) # shell退出后内核监控台才返回。
-                assert '[USER_SHELL_EXIT]' in text[offset:] and 'program sh exited 0' in text[offset:] # 真实收拢页/FD/静态池由launch核对。
-                offset=len(text); wire.sendall(b'echo after-shell\n'); text=wait('[CONSOLE_UPDATE] view=0 commands=2 page=0',offset) # 回到内核后输入仍完整。
+```
+
+**更新最终结果文件。** `memory` 返回并确认归还与复用以后，脚本还要运行 `orphans`，等 shell 自己退出，再确认监控台收到下一条输入。所有结果成立才保存 `memory_reuse_rounds`。
+
+<!-- replace: scripts/shell_test.py -->
+<!-- before -->
+```python
+                assert 'after-shell' in text[offset:] # 不只是退出而丢了后续UART。
+                result={'passed':True,'ring3_shell':True,'ram_file_and_device_readback':True,'other_user_during_cq_wait':True,'qmp_iops':1,'error_exec_survived':True,'returned_to_monitor':True,'orphan_rounds':24} # 只发布已观察事实。
+                result_path.write_text(json.dumps(result,indent=2)+'\n'); print('PASS user shell: alloc/file/async wait/other task/CQ/readback, failed exec, return to monitor') # 阶段演示实际完成。
+```
+<!-- after -->
+```python
                 assert 'after-shell' in text[offset:] # 不只是退出而丢了后续UART。
                 result={'passed':True,'ring3_shell':True,'ram_file_and_device_readback':True,'other_user_during_cq_wait':True,'qmp_iops':1,'error_exec_survived':True,'returned_to_monitor':True,'orphan_rounds':24,'memory_reuse_rounds':128} # 只发布已观察事实。
                 result_path.write_text(json.dumps(result,indent=2)+'\n'); print('PASS user shell: alloc/file/async wait/other task/CQ/readback, failed exec, return to monitor') # 阶段演示实际完成。
-                return result # 总入口可收集。
-            finally: # 包括断言、超时和QEMU错误。
-                if wire is not None: wire.close() # 只关闭自己的设备连接。
-                process.terminate() # 正常终止测试CPU，不称掉电。
-                try: process.wait(timeout=5) # 清理也有期限。
-                except subprocess.TimeoutExpired: process.kill(); process.wait() # 不遗留测试进程。
 ```
 
 <!-- run -->

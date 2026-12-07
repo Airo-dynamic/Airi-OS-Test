@@ -1,8 +1,8 @@
 # K39 · 初始化完成后直接进入用户 init
 
-从 K38 继续。当前镜像开机先做权限故障、堆耗尽、磁盘写入和用户程序演示，再进入监控台，手动输入run init才开始常驻监督。长期无人值守的设备需要另一条启动路径：准备真实资源、恢复已有存储，然后直接进入用户init。教学演示仍保留在默认normal配置中。
+K38 的默认镜像会先演示缺页恢复、堆扩展和实验扇区写入，随后才出现 `airi>`，等人输入 `run init`。如果希望复位后自己开始服务，内核要在准备完资源并恢复已有日志以后，直接启动 K36 的 `init`。运行 `./airios run --profile service`，从第一条用户提示符就可以输入 `hello`。这轮启动仍需要页表、PIT 和可操作的存储，启动时无需为了演示而把堆占到 1 MiB。
 
-本节增加三个串口配置。它们继续使用同一内核、用户ELF、文件和I/O机制，构建目录分别保存，不修改引导协议或用户ABI。启动配置由Make传入的编译宏固定，尚没有运行时启动参数、磁盘服务配置或通用服务管理器。
+下面先把初始化从演示代码移出，再让默认镜像沿用演示，服务镜像从已初始化的状态进入用户程序。另备两个服务配置分别观察引导未提供图形描述时的 UART，以及初始映像损坏时怎样保住可操作的监控台。Make 为这些配置建立各自的产物目录，内核根据该次构建使用的宏选择启动路径。
 
 | 配置 | 启动动作 | 到达的实际结果 |
 | --- | --- | --- |
@@ -234,7 +234,7 @@ void *airi_kmalloc(size_t bytes) { // 内核小对象入口，不引入宿主lib
     if (!heap.first || !bytes || bytes > HEAP_MAX_CHUNKS * HEAP_STEP_PAGES * 4096u - 32) // 未初始化、空请求或绝不可能容纳的对象不触发增长。
 ```
 
-时钟配置同样只执行一次。更新`kernel/arch/x86_64/timer.c`，从timer_demo删除初始化调用；main稍后显式调用timer_init，normal再等待五个真实tick。service也需要PIT支持sleep、超时与用户调度，不能因没有教学等待就漏掉设备初始化。
+**按下面两段更新 `kernel/arch/x86_64/timer.c`。** 首先保留安装 PIC 路由和设置 PIT 的 `airi_timer_init()`。K36 的 init 要暂停一百个节拍才重启 shell，服务配置必须先让 IRQ0 可以实际到达，否则它退出第一代后就等不到下一代。这个调用会由后面的内核入口执行。
 
 <!-- write: kernel/arch/x86_64/timer.c -->
 ```c
@@ -280,6 +280,12 @@ void airi_timer_init(void) { // 调用前已安装自己的IDT，内核目前仍
     airi_log("[TIMER_CONFIG] lapic=disabled pic_mask=0x%x pit_divisor=%u", (unsigned)mask, (unsigned)divisor); // 尚未开放IF时记录硬件配置。
     __asm__ volatile("sti" ::: "memory"); // 允许CPU接收已经安装入口的时钟IRQ。
 }
+```
+
+**追加时钟读取、中断处理和单独的演示。** IRQ0 仍先递增 `ticks` 再向主 PIC 发 EOI。`airi_timer_demo()` 只观察已经工作的时钟，在调用时刻取 `start`，等待增量达到五。普通镜像走这段观察，服务镜像可直接使用同一个已配置的时钟。
+
+<!-- append: kernel/arch/x86_64/timer.c -->
+```c
 uint64_t airi_timer_ticks(void) { // x86-64对齐64位读取不撕裂，当前无多核并发。
     return ticks; // 每次真正读取IRQ更新过的对象。
 }
@@ -838,7 +844,7 @@ def check_init(profile='normal'): # 默认串口主线，不读取frontend或字
 ```
 
 <a id="service-observe"></a>
-## 从复位直接到 sh，再 logout
+## 从复位直接进入 sh，退出后由 init 重开
 
 完成上述文件后构建服务镜像：
 
@@ -870,7 +876,7 @@ hello
 [USER_SHELL_PROMPT]
 ```
 
-使用`./airios run --profile service-no-framebuffer`走同一流程，资源记录中的framebuffer应为0；其余用户命令保持。要观察启动装载故障，运行故障镜像：
+使用 `./airios run --profile service-no-framebuffer` 走同一流程，本轮资源记录为 `framebuffer=0`，`hello` 和退出重启均实际完成。若资源记录已出现但迟迟没有 `sh>`，先看 `[INIT_SESSION]` 和 `[INIT_START]` 是否到达，再找第一代 `sh` 的 `[EXEC_COMMIT]`。要单独观察装载失败，运行故障镜像：
 
 ```sh
 ./airios run --profile service-init-failure # 只替换初始映像选择，不破坏正常init或实验盘。
@@ -893,5 +899,5 @@ airi>
 
 `./airios build --profile service --graphics`会以状态2退出并提示省略--graphics；这发生在字体检查之前。服务目前只消费UART，尚未将PS/2或图形Terminal接成用户TTY。
 
-service不是已经完成开发板部署。它仍依赖当前x86-64 QEMU、OVMF/Limine、固定实验盘和轮询块后端，网络、C++服务、隧道与物理按键尚在后续。下一步沿块请求接入真实设备中断，把IRQ中的事件记录与普通服务栈中的完成收集分开。
+本轮在 x86-64 QEMU 的三个服务配置上实际完成上述串口操作。普通和无帧缓冲服务各持续十二代 shell，故障服务回到监控台后仍能查询 64 KiB 的初始堆并启动 `hello`。下一章沿同一个块请求接入设备中断，让设备可以主动提醒内核收取完成。
 
