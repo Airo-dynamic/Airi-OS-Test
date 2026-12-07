@@ -23,11 +23,14 @@
 - [x] K12 `boot.py` 分开共享机器参数、独立固件变量、QMP 会话、串口结果和正常/故障收尾。`console_test.py` 依次追单条命令、完成标记和两条实际设备通路，实测四种配置启动和三次输入。
 - [x] K13 `manage.py` 从构建参数与 ELF 到各子命令，`airios` 传递 shell 参数；按实际消费者说明 `.clangd`、`.clang-format` 与 `.gitignore`。`boot/AiriBoot/Makefile` 实际报告当前状态，build 退出 2。
 - [x] L01 `ordinary.c` 沿 shell 参数到 libc，`raw_start.S` 沿文件描述符 1 到 `write` 与退出。解释 `run.sh` 的两次直接运行、两次 GDB 与结果判断，拆分 `linux_lab.py` 的传输和 `kernel_debug.py` 的三个停点。执行本机 Linux 实验和本机 GDB 对 QEMU 的调试。
-- [ ] T01–T03、T04 从 L01 分出。按正文解析、检查点按序写入、切换固定 Git 来源、保护快照、记录进度的实际改动细分。复读已认可的 T04 并复跑既有九项替换观察。
+- [x] T01 `course.py` 读取清单、依次闭合 00→02、区分正文和编辑、校验整章并写出 K13；从完整参考工程取得材料。T02 `snapshots.py` 从 Git 或普通源码包固定来源，再构造和交接快照、检查旧树的个人修改。
+- [x] T03 `docs_check.py` 核对完整参考工程；`learning.py` 读取编号、复跑路线、分别写位置；`route_test.py` 核对临时路径、旧快照和失败进程；`tutorial_coverage.py` 将变更块身份接到正文。T04 复读认可稿并复跑九项现有观察。
 
 09 和 10 从各自的检查点独立重建。09 的主机程序显示 4096 KiB、`theme day` 的错误和 `commands=6`。10 从 QEMU 的串口收回全部六次应答，从串口日志还看到命令行之后独立的 `serial-mainline`。两章的命令块使用独立的 `sh -eu`。在已有成功产物的隔离目录中，09 暂时移开 C 输入，10 设置空 `AIRI_CLANG`，两次都退出 1，分别停在编译失败和工具选择失败处。
 
 K11–K13 的原有命令全部通过。K13 的 `./airios test` 另外通过主机检查、四次启动和三次输入。实际在伪终端运行 `./airios run --profile normal`，等提示后输入 `mem`，看见统计与 `commands=1`，再从 QEMU 正常退出。L01 在 Linux `6.18.60-2-cachyos-lts` 执行原有 `run.sh`。GDB 观察到 `number=1 fd=1 length=47` 与 `result=47`，返回地址与 `airi_after_write` 相同；关闭标准输出后 `raw` 返回 1。本机 GDB 达到 QEMU 三个停点，`AIRI_STACK_OK` 和 `AIRI_KERNEL_ABI_OK` 均为 1。两条 SSH 包装的远端传输和转发未重跑。
+
+工具路线从各自检查点重建。T01 从参考工程取得资料，实际重建 K13。T02 两份 K13 导出的自有源码摘要相同。T03 原命令在阶段学习目录因缺少清单所列的后续实现而失败。修订后，学习目录运行路线观察、列表与帮助，指向完整参考工程运行全量检查；10 项既有观察中 9 项执行，未安装图形时跳过 1 项。T04 的 9 项精确替换观察通过。
 
 ## 后续学习顺序
 
@@ -54,14 +57,24 @@ K14–K17 均复跑各自的命令。K14 的正常镜像从 UD 和 GP 返回，�
 
 ### 从时钟走到进程与文件
 
-- [ ] K18 `timer.h` 与 `timer.c` 逐段建立 PIC 路线、PIT 周期、IRQ 计数与 EOI，沿 `traps.S` 和 `trap.c` 回到 `hlt` 之后。从 Makefile、`main.c`、`boot.py` 分别复现正常与 IRQ 被屏蔽后的观察。
-- [ ] K19 `memory.h` 和 `memory.c` 保有带保护页的任务栈，`switch.S` 与 `task.c` 写入首帧、切换、继续与回收。沿 `main.c`、Makefile、引导观察和命令入口，核对交错、局部变量以及损坏栈走备用栈。
-- [ ] K20 `vm.h`、`paging.c` 和 `memory.c` 分开地址空间与用户权限；`trap.h`、`traps.S`、`trap.c` 连接段权限、TSS 与系统调用；`serial.c`、`probe.S`、`user.c` 追实际用户输入、返回值与故障退出。核对主机和 guest 的生命周期。
-- [ ] K21 `elf.h`、`elf.c`、`elf_test.c` 分开 ELF 校验的可用输入与拒绝条件；沿用户链接脚本、库、`_start` 与 `hello.c` 核对 C 入口和物理装载；追 `user.c` 与 `images.S` 怎样取到同一份链接结果。
-- [ ] K22 `user.c` 的任务现场和页复制，配套的时钟分派、用户库新增调用和 `processes.c` 的家族进程。以父进程阻塞和子进程结束的实际事件追到恢复与收回。
-- [ ] K23 `user.c` 的候选映像、校验失败和原子提交，`worker.c` 的实际替换结果，用户库、编译嵌入、控制台服务和 host 观察的全部改动。用失败后的下一次命令验证会话继续。
-- [ ] L03 `process.c` 的父子修改、两次 exec 路线与文件描述符偏移，`run.sh` 的实际 GDB 停点、阶段选择和结果记录。用本机 Linux 的每次执行结果复读。
-- [ ] K24–K27、L04。沿 `/seed` 的共享偏移和实验盘的一次写入，接 DMA、提交、重启恢复。用 Linux 同一次文件及目录同步对照。
+- [x] K18 `timer.h` 与 `timer.c` 逐段建立 PIC 路线、PIT 周期、IRQ 计数与 EOI，沿 `traps.S` 和 `trap.c` 回到 `hlt` 之后。从 Makefile、`main.c`、`boot.py` 分别复现正常与 IRQ 被屏蔽后的观察。
+- [x] K19 `memory.h` 和 `memory.c` 保有带保护页的任务栈，`switch.S` 与 `task.c` 写入首帧、切换、继续与回收。沿 `main.c`、Makefile、引导观察和命令入口，核对交错、局部变量以及损坏栈走备用栈。
+- [x] K20 `vm.h`、`paging.c` 和 `memory.c` 分开地址空间与用户权限；`trap.h`、`traps.S`、`trap.c` 连接段权限、TSS 与系统调用；`serial.c`、`probe.S`、`user.c` 追实际用户输入、返回值与故障退出。核对主机和 guest 的生命周期。
+- [x] K21 `elf.h`、`elf.c`、`elf_test.c` 分开 ELF 校验的可用输入与拒绝条件；沿用户链接脚本、库、`_start` 与 `hello.c` 核对 C 入口和物理装载；追 `user.c` 与 `images.S` 怎样取到同一份链接结果。
+- [x] K22 `user.c` 的任务现场和页复制，配套的时钟分派、用户库新增调用和 `processes.c` 的家族进程。以父进程阻塞和子进程结束的实际事件追到恢复与收回。
+- [x] K23 `user.c` 的候选映像、校验失败和原子提交，`worker.c` 的实际替换结果，用户库、编译嵌入、控制台服务和 host 观察的全部改动。用失败后的下一次命令验证会话继续。
+- [x] L03 `process.c` 的父子修改、两次 exec 路线与文件描述符偏移，`run.sh` 的实际 GDB 停点、阶段选择和结果记录。用本机 Linux 的每次执行结果复读。
+
+K18–K23 从独立源码检查点运行两次，其中 K18 验证正常从 `hlt` 后继续及屏蔽后超时，K19 验证 `121212`、栈保护和备用栈；K20 核对正常输出、两次无效缓冲、GP、PF 和坏返回栈。K21 的 `hello.elf` 最后一段确为四个文件字节、`0x2010` 字节内存。本机 GDB 实际停在用户 `main`，见到参数 `hello`、初值 `0x41` 与末尾零字节。K22 和 K23 的 guest 程序实际等待、替换和回收，串口在报告 `cannot load broken: error=-8` 后仍能运行 worker 并给出退出码 23。L03 本机运行获得孩子的 `ab`、父后续的 `cd` 和退出 23，确实命中 GDB 的 exec 捕捉点。
+
+### 从文件描述符走到重启恢复
+
+- [ ] K24 `file.h` 与 `file.c` 建立 RAM 文件、打开对象、FD 引用和读写；`user.c` 核对范围再消费偏移；用户 ABI、`files.c`、`worker.c`、嵌入与构建沿 `/seed` 的 `ab`、`cd`、`ef` 完成，主机观察覆盖耗尽与定位。
+- [ ] K25 `x86_io.h`、`block.h` 与 `virtio_block.c` 从 PCI 发现和队列建立走到最后一扇区的 DMA、索引与完成。复核 `main.c`、构建和观察中的正常、只读、缺设备、发布失败。
+- [ ] K26 `journal.h`、`journal.c` 与 `demo.c` 分开数据和提交扇区、同步后可见与坏尾恢复。核对块接口、主机故障序列、真实设备输出和启动观察。
+- [ ] K27 `storage.h`、`service.c` 连接日志数据与受检用户内存；内核分派、用户库、程序嵌入和串口命令追一条记录。沿 `storage_test.py` 的两次独立虚拟机、同一盘和各自的结果定位重启恢复。
+- [ ] L04 `io.c` 沿一次文件偏移、向量短读、预分配、映射和中断、直接 I/O，以及文件与目录同步的各步骤，运行 `run.sh`，解释给出阶段参数和保存证据的改动。
+
 - [ ] K28–K32、L05–L07、K33、L08。从一次短读和非阻塞管道进入等待、登记和异步完成。先处理 K31/K32 的长实现。L06 沿认可稿复跑实际 `abc` 输入和压力连接；L07 取得完成记录后进入 K33，随后在 L08 对照同一负载。
 - [ ] K34–K40。沿退出、托管、服务重启、页归还和设备中断逐章连接拥有者、清理动作和实际主机/guest 观察。
 - [ ] K41–K48。以具体的父子运算、TLS 初值和文件 I/O 拆分汇编现场、用户 ABI、显式偏移、单调时间与分配器增长。

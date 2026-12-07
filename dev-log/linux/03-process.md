@@ -1,6 +1,8 @@
 # L03 · 同一个 PID 换了哪些状态，哪些 FD 仍然存在
 
-从K23和L02继续。AiriOS已经能复制用户页、等待孩子并替换ELF；Linux里的同名操作还带着更多状态。我们沿同一组可观察结果对照：孩子改内存，父为何仍读 42；孩子更换程序，父为何仍等待同一 PID；孩子在新程序里读文件，父为何跳过已读字节。本节用一个父进程创建孩子，孩子先让两次execve失败，再把自己换成同一可执行文件的另一条入口分支。父亲最后检查内存、退出状态和文件偏移。实验文件都由 mkstemp 创建。用于 FD 继承的文件立即 unlink，缺失目标也先删除；坏 ELF 则保留到执行尝试完成再清理。不会使用项目中的数据文件。
+K23 的父进程能够等待同一个孩子完成 `exec` 后退出，L02 则在 Linux 上观察过一页匿名内存。现在在 Linux 上结合这两项操作，再加上一份打开的文件，内容是 `abcdef`。父进程创建孩子以后，孩子先改自己的内存，再通过 `execve()` 用新参数重新运行同一个可执行文件。新程序从继承的文件描述符读出 `ab`，然后退出。父进程等到原来的孩子，读回自己页中的 42，再从同一份打开文件读到 `cd`。
+
+依照本节分别保存这三次出现的结果，便可以看清哪些状态在进程之间独立，哪些随着原 PID 保留，以及哪些属于共同打开的文件。开始编写时，三份临时文件都由 `mkstemp()` 在本实验目录建立。存放 `abcdef` 的文件建立后先删除路径名，后续只能通过已经打开的描述符继续读。
 
 <a id="linux-fork-memory"></a>
 ## fork 后先共享物理页，修改时才复制
@@ -27,7 +29,7 @@ argv是以空指针结束的参数指针数组，envp是以空指针结束的环
 
 waitpid先等指定孩子状态变化，返回的是孩子PID；status是编码后的状态，不是可以直接当23使用的整数。先用WIFEXITED判断正常退出，再用WEXITSTATUS取出23。AiriOS当前直接传普通退出码或自有负故障编码，两者ABI不同。
 
-**新建 `labs/linux/p3` 并敲入下面程序。** 宏、系统调用声明、错误出口和清理均包含在这里；本机Mac只能编译其平台检查分支，真实机制需要Linux运行。
+**新建 `labs/linux/p3/process.c`，先写错误处理与完整读写的帮手。**
 
 父子、文件和替换后的入口放在一份可执行文件中，数据跨越边界的位置可连续观察。
 
@@ -82,6 +84,14 @@ static void read_two(int fd, char *out) { // 此实验精确读取两字节以�
         done += (size_t)n; // 推进实际数量。
     }
 }
+```
+
+新映像的 `main()` 将从字符串参数中重新取得留下的 FD、带关闭标志的 FD 和原 PID。下面的 `number()` 先按十进制解析这些字符串，再核对是否完整消耗输入、数值是否能装入 `int`。这样后面的继承观察才有明确的描述符编号与进程身份。
+
+**追加十进制参数读取。**
+
+<!-- append: labs/linux/p3/process.c -->
+```c
 static int number(const char *text) { // 新映像只能从argv字符串接收旧FD数值和PID。
     char *end; // strtol告诉我们是否有未消费后缀。
     errno = 0; // 区分溢出与合法数值。
@@ -359,16 +369,31 @@ subprocess.run(['scp','-q','-o','BatchMode=yes','-o','ConnectTimeout=10',  # scp
 ```
 
 <a id="linux-p3-evidence"></a>
-## 执行路径与已有证据边界
+## 比对真实运行和成功替换的调试停点
+
+在 x86-64 Linux 的学习目录，先进入 `labs/linux/p3/`。脚本将在当前目录编译 `process.c`，并在此写运行与调试日志。
+
+```sh
+cd labs/linux/p3
+sh run.sh
+```
+
+从 macOS 发起时，在学习目录使用工程的 Linux 入口。远端运行同一份脚本，本机将取回这轮结果。
 
 ```sh
 ./airios linux-lab --phase p3 # 向个人主机独立p3目录运行并取回实际证据。
 ```
 
-执行器先写verified=false，再尝试个人主机airi@ssh.airi-dynamic.top。成功运行应在process.log中出现LINUX_P3_OK，在gdb.log中出现精确的[GDB_EXEC_STOP]，最后remote.json才标verified=true。2026-10-15 的既有连接实际返回255，日志为Connection closed by UNKNOWN port 65535；程序、GDB 和 Linux 输出都未验证。完整源码与操作已提供，不能把下面的预期误当成作者实测。
+本机 x86-64 Linux 的 `process.log` 中有三条记录。PID 与缺页次数随运行变化，重点看前两条是同一个孩子，最后一条对应原来的父进程。
 
-连接可用时，正常结果应表明：父映射保持42；孩子PID跨exec不变；新数据/BSS分别11和0；普通FD继承、CLOEXEC表项不再指向旧文件；孩子退出23；父随后读cd。这些是检查条件，不预设PID或缺页次数。
+```text
+[LINUX_BEFORE_EXEC] pid=3076969 private=99 global=88 minor_fault_delta=1 failures=ENOENT,ENOEXEC
+[LINUX_EXEC_CHILD] pid=3076969 global=11 bss=0 inherited_fd=3 read=ab
+[LINUX_P3_OK] parent=3076968 child=3076969 wait=23 private=42 shared_offset=cd
+```
 
-BOSS与Taishan的工作请求还会涉及FD关闭、短读写、向量缓冲区和持久性；下一存储阶段把FD对象与偏移纳入AiriOS，再用Linux的pread/pwritev和同步顺序对照。此处没有验证掉电恢复或多线程fork。
+前两条中的全局值从 88 变为 11，因为新映像从文件字节重新初始化数据。文件描述符 3 则仍引用旧的打开文件，孩子读出的 `ab` 推进了同一个偏移，所以父随后读到 `cd`。另一次由 GDB 启动的进程在真正完成 `exec` 时写出 `[GDB_EXEC_STOP]`。如果普通运行成功而 `result.json` 仍为假，查看本次 `gdb.log` 是否命中这个捕捉点。若走远程入口且 `remote.json` 还是 `verified=false`，先从对应的连接日志判断脚本有没有到达远端。
+
+下一章给 AiriOS 加入文件描述符表和打开文件对象，沿一次 `read()` 将这里观察到的共享偏移接回内核自己的实现。
 
 机制依据为[Linux fork](https://man7.org/linux/man-pages/man2/fork.2.html)、[execve](https://man7.org/linux/man-pages/man2/execve.2.html)、[waitpid](https://man7.org/linux/man-pages/man2/waitpid.2.html)和[GDB捕捉点](https://sourceware.org/gdb/current/onlinedocs/gdb.html/Set-Catchpoints.html)。

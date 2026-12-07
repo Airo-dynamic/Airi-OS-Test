@@ -1,6 +1,6 @@
 # K22 · 让 fork 的孩子抢占运行，让 wait 的父进程真正阻塞
 
-K21 每次只运行一个用户程序。现在 processes 调用 fork 后，父子需要继续同一个 C 调用点，却保留互不影响的数据；父调用 wait 时，也不能靠在内核里忙等阻止孩子获得 CPU。一次用户退出就回启动栈的做法，已经无法支撑这组关系。本节让多个用户根同时存在：fork逐页复制，父子从同一个用户调用点得到不同返回值；timer在完整用户现场边界轮转；wait让父退出可运行集合，孩子结束后填写父的结果并唤醒。整个会话结束才回启动栈统一核对资源。
+K21 的 `hello` 从自己的 `main()` 返回以后，内核就回到启动栈。现在换一份用户程序 `processes`。父进程先把一页中的第一个字节设成 42，再调用 `airi_fork()`。孩子从同一个调用点返回，在自己的页中把 42 改成 99，最后以 23 退出。父进程调用 `airi_waitpid()` 后先让出 CPU，等孩子结束再继续，此时应读到退出码 23 和自己页中原来的 42。
 
 用户工作负载在申请页中写42，孩子复制后改99，父仍看到42。随后两个孩子只做用户忙等，不主动yield，用真实IRQ证明不同用户根能抢占切换。最后把八项进程表填满，确认第八次 fork 返回−11，再按身份逐个回收七个退出状态。exec下一节接入，当前调用号7仍返回−38。
 
@@ -501,7 +501,7 @@ rollback: // 已有用户页面不受本次耗尽影响。
 
 resume仍统一检查用户CS/SS、规范RIP/RSP和RFLAGS。用户故障走exit_current，可能继续别的用户而不立即回启动栈。新增调用号4=yield、6=fork、8=waitpid、9=有界用户页申请；7留给下一节exec，当前明确ENOSYS。
 
-**继续追加安全返回、时间片和系统调用分派：**
+**继续追加安全返回与用户时钟的处理。**
 
 <!-- append: kernel/process/user.c -->
 ```c
@@ -523,6 +523,16 @@ struct airi_trap_frame *airi_user_timer(struct airi_trap_frame *f) { // IRQ路�
         return schedule(REASON_TIMER); // 没有其他可运行者时恢复同一个进程。
     return airi_user_resume(f); // 也不能跳过坏返回检查。
 }
+```
+
+### 从一次用户陷入取得身份，再执行它请求的动作
+
+下面由 `airi_user_trap()` 处理启动与用户系统调用。正常启动时，旧启动栈的现场保存在 `kernel_return`。以后父进程的 `airi_waitpid()` 经向量 128 进入时，`f` 才是这次父进程现场。入口把它存入 `current->frame`，再按调用号 8 交给前面写好的 `wait_current()`。若要睡等，后者交出的将是另一个可运行进程的现场。父的用户调用返回地址仍保存在自己的栈和现场中。
+
+**继续追加启动与故障分支，下一段接上系统调用号的分派。**
+
+<!-- append: kernel/process/user.c -->
+```c
 struct airi_trap_frame *airi_user_trap(struct airi_trap_frame *f) { // 内核仍不可抢占，只在完整用户陷入边界处理进程状态。
     if (f->vector == 129 && f->cs == 8 && !session_active && current && current->state == USER_RUNNABLE) { // 内核启动一组已经准备好的用户。
         kernel_return = f; // 启动栈的继续位置一直保留。
@@ -538,6 +548,14 @@ struct airi_trap_frame *airi_user_trap(struct airi_trap_frame *f) { // 内核仍
         airi_log("[USER_FAULT] pid=%u vector=%llu error=0x%llx rip=0x%llx cr2=0x%llx", current->pid, (unsigned long long)f->vector, (unsigned long long)f->error, (unsigned long long)f->rip, (unsigned long long)(f->vector == 14 ? airi_trap_fault_address() : 0)); // PF才读取本次CR2。
         return exit_current(-(128 + (int)f->vector)); // 自有故障编码，不宣称Linux信号ABI。
     }
+```
+
+新调用复用前面的页和进程操作。`fork_current(f)` 给孩子另存一份返回为 0 的现场，父的结果则留在当前 `f->rax`。等待需要让出 CPU 时直接返回 `wait_current(f)` 选到的现场。普通的输出、查询或分配则在本次用户现场填好结果，再由 `airi_user_resume(f)` 检查并恢复。
+
+**继续追加调用号分派，完成陷入处理函数。**
+
+<!-- append: kernel/process/user.c -->
+```c
     if (f->rax == 1) { // 有界同步write，仍只支持stdout/stderr。
         char buffer[256]; // 同步内核副本不保存用户借用。
         if (f->rdi != 1 && f->rdi != 2) // 通用FD表在文件阶段接入。
@@ -723,7 +741,7 @@ void airi_yield(void) { // 可主动让出，但抢占工作负载不使用它�
 }
 ```
 
-**新建 `labs/airios/processes.c`。** 这是实际用户工作负载，不在宿主伪造调度轨迹。
+**新建 `labs/airios/processes.c`。先写父子各自的内存写入和第一次等待，后面再接时钟抢占与容量观察。**
 
 <!-- write: labs/airios/processes.c -->
 ```c
@@ -762,6 +780,16 @@ int main(int argc, char **argv) { // 同一个ELF入口会在fork后沿两个返
         return 86; // 任一错误都使根会话失败。
     if (airi_waitpid(child, &status) != -10) // 已回收孩子不能重复wait。
         return 87; // -ECHILD明确终止，不允许永久等待。
+```
+
+### 在没有主动让出的情况下，让两个孩子都能运行
+
+刚才已收回第一个孩子的退出码。接下来由父进程再创建两个孩子。它们分别执行 `busy_ticks(4)`，只读时钟并在用户态做短循环，没有调用 `airi_yield()`。父进程依次等待先创建的与后创建的孩子，要求分别获得 11 和 12。即使完成时序变化，`waitpid` 也按传入的 PID 找回对应退出码。
+
+**继续追加两个忙等子进程与父进程的等待。**
+
+<!-- append: labs/airios/processes.c -->
+```c
     long first = airi_fork(); // 再创建两个只做用户忙等的孩子。
     if (first < 0) // 保留资源失败语义。
         return 88; // 不假装任务已创建。
@@ -780,6 +808,16 @@ int main(int argc, char **argv) { // 同一个ELF入口会在fork后沿两个返
         return 90; // 身份关联错误则失败。
     if (airi_waitpid(second, &status) != second || status != 12) // 再收另一个孩子，可能已是僵尸。
         return 91; // 同时覆盖阻塞和立即回收路径。
+```
+
+### 把进程表填满，再逐个读取退出结果
+
+这次创建孩子后不立即等待。孩子可以先以 7 退出，保存退出结果的槽却要等父进程取走状态以后才能复用。加上父进程的一个槽，七个孩子会用完八项表，所以第八次 `fork` 应返回 `-11`。循环先记下实际拿到的七个 PID，再逐个等待它们并核对退出码。
+
+**最后追加容量和回收观察，完成主程序。**
+
+<!-- append: labs/airios/processes.c -->
+```c
     long children[8]; // 父进程记录表满前实际创建的孩子身份。
     unsigned count = 0; // 只统计真正fork成功的项。
     for (unsigned i = 0; i < 8; ++i) { // 一个父加最多七个孩子，第八次必须明确失败。
@@ -882,7 +920,7 @@ $(OUT)/user/processes.elf: $(USER_COMMON) $(OUT)/user/processes.o labs/airios/pr
 ./airios test  # 主机边界、六种启动与UART/PS2都必须在多用户会话后继续成立。
 ```
 
-既有 QEMU 记录先显示父6复制四个用户页创建孩子7；孩子退出23，父数据保持42。后两个孩子退出11和12，内核记录timer_switches与wait_blocks均非零。表满演示输出`table_full=-11 reaped=7`，最终PROCESS_DEMO_OK报告reclaimed=1，继续READY和串口命令。PID与计数依前置演示和调度时机变化，不把某个tick数当固定结果。
+一次真实的 QEMU 启动中，父 PID 6 为子 PID 7 复制了四个用户页，孩子随后写出 `[FORK_CHILD_OK] private_value=99`，以 23 退出。日志后面的 `[PROCESS_FORK_WAIT_OK]` 来自仍读到 42 的父进程，它还核对了另外两个退出码 11、12 和表满后的七次回收。最后内核打印 `[PROCESS_DEMO_OK] fork=copy wait=blocked timer_switches=3 wait_blocks=4 reclaimed=1`，继续进入串口会话。两项计数会随调度改变，成功需要实际经历时钟交接和阻塞等待。
 
 调试可在fork_current、wait_current、airi_user_timer查看不同进程的space.root、frame->rsp和owned中的相同VA/不同PA。在孩子结束唤醒父后，先观察REAP_PENDING仍持有内核栈，再到另一次用户陷入查看其变UNUSED。不要在仍停于孩子退出C栈时手工调用cleanup。GDB 远端既有连接限制沿 L02，自动 guest 运行与尚未验证的交互停点分别记录。
 

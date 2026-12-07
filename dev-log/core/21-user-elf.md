@@ -1,6 +1,6 @@
 # K21 · 装载独立静态 ELF，进入自己的用户 C 运行时
 
-K20 已能把一页指令放进 ring3，代码位置、栈位置和字节数量却都由内核预先约定。现在把用户程序写成普通 C：除了指令，它还有 initialized 的初值、尚无初值的 zeroed 数组和 main 的参数。只复制一段汇编字节，不能告诉内核这些对象需要哪些内存和权限。
+K20 已经让一段用户汇编在 ring3 输出文字。内核当时直接把固定字节复制到 `0x400000`。现在要运行自己写的 C 程序 `hello`，让它从 `main()` 取得程序名，读到 `initialized[0] == 0x41`，并确认一份 8192 字节的静态数组 `zeroed` 在启动时全为零。这些对象对地址、权限和初始字节各有要求，因此我们先将程序链接成一份独立的 `hello.elf`，让内核按它的装载记录建立内存。
 
 用户构建因此先产出独立 ELF，由程序头描述装载要求。内核按段分配页，复制文件提供的字节，其余跨度保留零，再把 argc/argv 放进初始用户栈。CPU 随后从用户 _start 进入 main，字节函数和输出包装则由这份 ELF 自己链接的 libc 子集提供。
 
@@ -15,7 +15,7 @@ zeroed 需要在进程中占 8192 字节，却不必把 8192 个零都存进文�
 
 ELF 文件头还给机器类型、入口和程序头表位置。装载器读取 PT_LOAD，不从节名猜哪些内容需要运行。每个 LOAD 的 p_offset 是文件起点，p_vaddr 是用户虚拟目标。p_paddr 不成为用户物理目标：物理页仍从内核页池分配，否则输入文件就能要求覆盖内核。
 
-本次 initialized 的值来自 .data 文件字节，zeroed 的值来自零填充。段的起止不一定对齐页边界，映射要向外覆盖整页；复制却仍从准确 p_vaddr 开始，只复制 filesz。先清零所有数据页，再覆盖文件部分，既保住 BSS，也让页边缘保持零。
+在本次实际的 `hello.elf` 中，最后一项 `LOAD` 要求从文件偏移 `0x3000` 取得 4 字节，放到用户虚拟地址 `0x402000`，而它在内存中需要 `0x2010` 字节。前四字节包含 `initialized` 的初值，其余部分包含对齐留下的间隔，以及要求为零的 `zeroed`。映射要向外覆盖到下一页边界，所以这一段需要三个数据页。装载函数先清零每个页，再覆盖那 4 字节，`hello` 进入 `main()` 才能同时读到这两项结果。
 
 首版只接受 ELF64、小端、x86-64、静态 ET_EXEC，最多 16 个程序头、8 个 LOAD、63 个段数据页，第 64 页留给初始栈。用户段在低 256MiB，动态装载器、TLS、可执行栈、RWX 与共享边缘页的 LOAD 布局都拒绝。这是当前装载合同，范围外不代表所有 ELF 都非法，而是本实现不支持。
 
@@ -192,7 +192,7 @@ static void fixture(void) { // 每个失败只改变一个关键事实。
 
 fixture 已形成两段、三页的独立文件输入，数据段只有四字节文件内容，却要求 8192 字节内存。下面的 rejected 保存原 view 的完整字节，corrupt 每次恢复 fixture 后只改一项，main 再逐项要求拒绝与原输出保持。
 
-**继续追加正常与破坏观察：**
+**继续追加坏文件的观察助手和正常输入。最后一段再逐一调用坏文件观察。**
 
 <!-- append: tests/unit/elf_test.c -->
 ```c
@@ -215,6 +215,16 @@ int main(void) { // 本程序只验证解析器，不替代guest的BSS和权限�
     assert(!airi_elf_inspect(image, sizeof(image), &view)); // 正常输入应通过。
     assert(view.count == 2 && view.pages == 3 && view.entry == 0x400000); // 页预算与段数量来自实际向外舍入。
     assert(view.segments[1].file_bytes == 4 && view.segments[1].memory_bytes == 8192); // 文件和内存长度明确区分。
+```
+
+### 仅改一项输入，核对解析失败没有交出半份结果
+
+刚才用于主机观察的两段输入比真实 `hello.elf` 更小，所以其中数据段的 `memory_bytes` 正好为 8192。下面保持同一输入起点，只调整单独一个字段。例如 `corrupt(96, 4097, 8)` 将第一段的 `p_filesz` 换成 4097，超过该段原有的 `p_memsz = 4096`。预期结果是 `airi_elf_inspect()` 报错，之前带 `0xa5` 的输出对象仍逐字节不变。其他输入依次核对同样的写回约定。
+
+**继续追加所有拒绝路径，完成主机程序。**
+
+<!-- append: tests/unit/elf_test.c -->
+```c
     rejected(63); // 不完整文件头。
     corrupt(5, 2, 1); // 大端输入当前不支持。
     corrupt(18, 183, 2); // AArch64不是当前用户CPU目标。
@@ -874,6 +884,7 @@ $(OUT)/labs/airios/images.o: labs/airios/images.S $(OUT)/user/hello.elf
 
 <!-- run -->
 ```sh
+sh -eu <<'SH'  # 构建或回归失败后停止，不继续读取上次构建的 ELF。
 ./airios test  # 五组主机边界、六种启动、三条真实输入都运行本节镜像。
 PYTHONPATH=scripts python3 - <<'PYELF'  # 在构建主机只读检查独立用户产物。
 import subprocess  # 参数列表启动ELF工具。
@@ -884,13 +895,24 @@ print(report)  # 观察filesz/memsz的实际差别。
 assert 'INTERP' not in report and '(NEEDED)' not in report  # 不能依赖宿主解释器或动态库。
 assert not subprocess.check_output([tool('llvm-nm', 'llvm'), '-u', str(binary)]).strip()  # 用户符号全部由自有对象解析。
 PYELF
+SH
 ```
 
-既有 QEMU 记录输出`[ELF_LOAD] entry=0x400000 segments=3 data_pages=6 argc=1`，然后`[ELF_USER_OK] argc=1 data=initialized bss=8192 libc=own`，pid5正常退出0，页池与堆空闲恢复。实际.data/BSS段包含对齐空隙，所以memsz和映射页数不只等于8192数组本身；以当前readelf报告为准。主机ELF检查覆盖正常输入、十四类破坏和原view保持；宿主不执行这些用户指令。
+重建后的 QEMU 串口先后出现下面三行。
+
+```text
+[ELF_LOAD] entry=0x400000 segments=3 data_pages=6 argc=1
+[ELF_USER_OK] argc=1 data=initialized bss=8192 libc=own
+[USER_EXIT] pid=5 code=0 user_ticks=0
+```
+
+第一行由内核在准备完成后发出，其中六页是代码一页、只读数据一页、可写数据三页和用户栈一页。第二行来自用户程序，它在 `main()` 检查过初值、零填充和重叠搬运，再经 `write` 系统调用将文字送到串口。第三行表示用户入口取得了 `main()` 的返回值并完成自身退出，内核可以回到启动任务收回这些页。
 
 故障操作已完整写在elf_test.c：每次只改一个字段，错误字符串指出格式或范围，旧view保持原字节。这里还没有exec替换运行中的地址空间；错误ELF与旧进程的事务交接会在exec接入时一并验证，不能提前宣称已完成。
 
-调试沿L01的QEMU/GDB连接，在airi_elf_inspect断点处等待前四个受控演示结束后，再给GDB加入独立用户符号：`add-symbol-file hello.elf 0x400000`、`hbreak main`、`continue`。hello.elf要先用scp传到自己的调试目录；内核批量调试脚本尚未自动发送这个新产物。main处查看argc、argv[0]、zeroed和initialized，再对照当前CR3和用户CS。此前远端 SSH 连接失败，交互 GDB 停点仍未验证。
+需要查看刚进入用户 C 时的值，可沿 L01 的 QEMU/GDB 连接在 `airi_elf_inspect()` 停下。此时加入独立用户符号 `add-symbol-file build/normal/user/hello.elf 0x400000`，设置 `hbreak *main` 后继续。若 GDB 在另一台机器上运行，应先复制同次构建出的 `hello.elf` 并填写其所在路径。
+
+本机 GDB 在 `main` 首指令停下时，CS 为 27，RDI 中的 `argc` 为 1，RSI 指向的参数数组首项为 `"hello"`。随后读到 `initialized[0] == 0x41` 和 `zeroed[8191] == 0`，能直接对上上一节的文件字节和零填充。
 
 下一步让多个用户上下文并存，时钟在完整用户现场边界轮转，再以页内容直接复制实现首版fork，使用本节ELF装载为exec准备新空间，wait负责结束状态和回收。COW、动态链接、完整POSIX和多线程进程继续保持明确边界。
 

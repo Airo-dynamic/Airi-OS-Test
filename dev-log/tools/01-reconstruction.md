@@ -1,6 +1,6 @@
 # T01 · 从一组前置关系重建自己的源码
 
-串口主线K13已经能独立构建，L01又写出了Linux对照程序和调试脚本；远端观察是否完成仍取决于实际连接结果。现在要另存一份K13源码作对照：工具从00开始读到K13，把每章写入、追加与精确替换的内容合成文件，再写到新目录。以后显式组合K13和图形G13时，共享的旧K11也只能应用一次，避免把较新的入口覆盖回去。
+写完 K13 后，学习目录里已经有一份能运行的串口内核。继续写过 L01 或手工改动一段代码后，有时想单独打开 K13 的源码，看当时的 `Makefile` 或串口入口写到哪里。现在写一个重建器，让它从每章的 Markdown 里读取当时的写入、追加和替换，合成一份 K13 并写入新目录。以后同时导出 K13 和可选图形 G13 时，两条路线共同依赖的 K11 也只能应用一次，否则较新的实现会被较早的版本覆盖。
 
 从L01结束的源码继续新建工具文件。参考工程提供课程正文、说明、读者资料和检查点JSON；正文里明确的编辑动作是重建输入，脚本将它们解析出来，而不是复制参考工程中的实现目录。自己的学习目录继续保留原有修改，对照版本写入另一个尚不存在的目录。
 
@@ -110,7 +110,7 @@ def ordered(names, data=None):  # 沿显式前置关系取得一次组合所需�
 
 `source_block` 从指定位置读取一份完整围栏，`edits` 则按正文顺序交出动作、路径、旧文本与新文本。replace 缺标签、缺围栏或旧文本只有空白都会失败。看似编辑却拼错格式的标记也报错，避免一个必要修改被静默略过。
 
-**先追加围栏读取和编辑解析；此时尚未写入任何目标目录：**
+**先追加 `source_block()` 和 `edits()` 的编辑标记处理。普通展示块的分支紧接在后面。**
 
 <!-- append: scripts/course.py -->
 ```python
@@ -145,6 +145,16 @@ def edits(document):  # 逐行走过正文，只在普通文本位置识别编�
             code, position = source_block(document, position)  # 按项目原生换行约定保留内容。
             yield mode, name, before, code  # 调用方稍后检查路径与已有状态。
             continue  # 这次源码内的标记不再被当成正文动作。
+```
+
+### 遇到展示块时越过整块，继续找下一条编辑
+
+例如在 02 章读完一个真正的追加块后，还会遇到正文或者为读者展示的结果。这里先尝试从当前位置匹配完整的围栏；匹配到就跳到末尾，里面的 `<!-- write: ... -->` 字样不会再次进入前面的编辑分支。遇到普通正文就只前进一行，但若这一行看起来要声明一次编辑、格式又不完整，工具会报告该行并停止，好让维护者回到原文改正。
+
+**继续追加普通围栏和逐行前进的处理，完成 `edits()`。**
+
+<!-- append: scripts/course.py -->
+```python
         fence = FENCE.match(document, position)  # 普通演算或命令围栏也要整体跳过。
         if fence:  # 展示代码里可以出现字面量编辑标记。
             position = fence.end()  # 不执行展示中的嵌套内容。
@@ -341,7 +351,7 @@ if __name__ == '__main__':  # 导入本模块只建立函数。
 <a id="t01-materials"></a>
 ## 用02验证顺序，再导出串口终点
 
-重建器本身已经写在学习目录，但它读取的正文与清单还需一起接入，否则只有工具却没有输入。先把课程资料复制到学习目录，正文、检查点JSON和说明随后供工具读取，参考工程中的实现目录不参与复制。`AIRI_TUTORIAL_SOURCE`可由环境指定；省略时采用命令中给出的桌面参考项目路径。来源与接收目录相同时跳过复制。
+重建器已经写在学习目录，接下来需要让它看到实际的正文和检查点清单。若完整参考工程位于 `~/Projects/Airi-OS-Test`，可以直接运行下面的命令。参考工程放在其他位置时，先用 `export AIRI_TUTORIAL_SOURCE="$HOME/Desktop/AiriOS-reference"` 指定其实际路径，本例用桌面下的 `AiriOS-reference`。当前目录仍应是手写的学习目录；脚本从参考工程只取得课程、检查点、画像和相关说明，后面再根据正文写出新的源码。
 
 复制`.codex/teaching`时，`ignore_patterns('graphics.json')`生成一个忽略规则，copytree据此跳过来源的完整图形清单，目标中已经保存的图形声明继续保留。复制其他目录时，`ignore=None`表示不设过滤；`dirs_exist_ok=True`允许合入已有资料目录，其中同名资料会更新，手写实现目录不在复制范围内。
 
@@ -355,7 +365,7 @@ import os  # 读取显式参考资料位置与可选GUI停点。
 from pathlib import Path  # 固定来源和当前学习目录。
 import shutil  # 只复制已声明的纯资料。
 from course import ordered, plan  # 使用刚写好的依赖闭合规则。
-source = Path(os.environ.get('AIRI_TUTORIAL_SOURCE', '/Users/bilibili/Desktop/AiriOS')).resolve()  # 来源不提供成品实现。
+source = Path(os.environ.get('AIRI_TUTORIAL_SOURCE', Path.home() / 'Projects/Airi-OS-Test')).expanduser().resolve()  # 从完整参考工程取得纯资料，可用环境变量指定路径。
 target = Path.cwd().resolve()  # 接收者仍是自己的手写工程。
 if source != target:  # 避免把同一文件复制到自己。
     for name in ('dev-log', 'docs', '.codex/teaching'):  # 这些目录只提供正文、画像和验证说明。

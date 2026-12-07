@@ -1,6 +1,6 @@
 # K18 · 用真实时钟 IRQ 唤醒停下的 CPU
 
-K17 已经能够分配小对象、查询内存，命令循环却仍不断检查设备。让 CPU 执行 `hlt` 可以暂停取指，省去暂停期间的主动检查；以后要继续执行，就需要一件不依赖当前代码循环的事来唤醒它。本章先接入周期计时设备，让它定期发出请求。请求到达 CPU 后进入中断处理，返回时继续执行 `hlt` 后面的指令。
+K17 启动后，内核持续询问串口和键盘有没有新字节。没有输入时，它也会重复检查。现在先用一次启动演示，观察 CPU 能否在没有工作时执行 `hlt` 暂停取指，再由继续运行的计时设备将它唤醒。CPU 接到请求后暂时进入中断处理，处理完就继续执行 `hlt` 后面的指令。
 
 我们用内存中的 `ticks` 记录实际处理过多少次计时请求。普通代码保存一个起始值，暂停并等待差值达到五，再输出结果。计时设备独立产生周期，CPU 执行处理函数，软件变量保存累计次数：这三个动作要逐一连接，等待循环才有理由最终结束。
 
@@ -108,7 +108,7 @@ PIC 已知道怎样交付 IRQ0，接着配置产生这个请求的 PIT。向控�
 
 正常代码在 `sti` 前发送 TIMER_CONFIG，留下本次路线、掩码和除数。故障 profile 只将主片掩码改成 0xff，其他准备照常完成；后面的观察可以据这条配置记录判断执行已到哪里。
 
-**继续追加时钟配置：**
+**开始写 `airi_timer_init()`。先关闭 CPU 的中断接收，再选定当前虚拟机的 PIC 路线。**
 
 <!-- append: kernel/arch/x86_64/timer.c -->
 ```c
@@ -120,6 +120,16 @@ void airi_timer_init(void) { // 调用前已安装自己的IDT，内核目前仍
         airi_panic("legacy PIC timer does not support x2APIC mode"); // 拒绝未支持配置而不是永远等不到IRQ。
     low &= ~(1u << 11); // 关闭本地APIC全局使能，选择单核PC兼容PIC直接交付路径。
     __asm__ volatile("wrmsr" :: "a"(low), "d"(high), "c"(0x1bu) : "memory"); // 保留APIC物理基址和其他标志。
+```
+
+### 确定 IRQ0 将使用哪个表项
+
+选好 PIC 路线后，CPU 的 IF 仍为 0。下面将主片的 IRQ0 到 IRQ7 分配到向量 32 到 39，其第一条恰好对应 PIT，交付时将走 `idt[32]`。用 `pic_write()` 发送的 `0x20` 本身只是初始化参数，设备真的开始交付，还要等后面写好掩码并开放 IF。
+
+**在 `airi_timer_init()` 中继续追加两片 PIC 的配置。**
+
+<!-- append: kernel/arch/x86_64/timer.c -->
+```c
     pic_write(0x21, 0xff); // 首先屏蔽主PIC全部八路。
     pic_write(0xa1, 0xff); // 屏蔽从PIC，键盘继续使用轮询而不是IRQ。
     pic_write(0x20, 0x11); // 主PIC初始化：级联、边沿、后续提供ICW4。
@@ -130,6 +140,16 @@ void airi_timer_init(void) { // 调用前已安装自己的IDT，内核目前仍
     pic_write(0xa1, 2); // 从PIC的级联身份为2。
     pic_write(0x21, 1); // 主PIC使用8086模式，软件发送EOI。
     pic_write(0xa1, 1); // 从PIC同样不自动EOI。
+```
+
+### 用同一个除数比较正常唤醒与屏蔽等待
+
+接下来两种镜像都向 PIT 的通道 0 写入 11931。在正常镜像里，写到主 PIC 的掩码为 `0xfe`，最低位为零，所以时钟请求有路可走。在故障镜像里，Make 定义 `AIRI_TEST_TIMER_MASKED`，这次的掩码是 `0xff`。稍后两边都会执行 `sti`，但故障镜像不会收到 IRQ0。这就是为什么只从串口看到 `TIMER_CONFIG` 时，只能判断初始化到达这里。
+
+**追加 PIT 除数、最终掩码与 `sti`，闭合初始化函数。**
+
+<!-- append: kernel/arch/x86_64/timer.c -->
+```c
     uint16_t divisor = 1193182u / 100u; // PIT输入频率近似1.193182MHz，整数分频得到约100Hz。
     out8(0x43, 0x34); // 通道0、先低后高两字节、模式2周期计数、二进制。
     out8(0x40, (uint8_t)divisor); // 先写分频器低八位。
@@ -419,7 +439,14 @@ PYTIMER
 SH
 ```
 
-2026-10-15 的正常记录先出现 `[TIMER_CONFIG] lapic=disabled pic_mask=0xfe pit_divisor=11931`，再出现 elapsed_ticks=5 的 TIMER_DEMO_OK，随后进入 READY 和命令循环。配置记录给出选择的通路与周期，完成记录才说明 IDT32 处理实际增加了计数；等待循环自身只读取它。其他次运行的差值可以大于五，这份历史值不固定每次唤醒次数。
+一次重建后的 QEMU 启动先后打印了下面两行，然后才进入命令循环。
+
+```text
+[TIMER_CONFIG] lapic=disabled pic_mask=0xfe pit_divisor=11931
+[TIMER_DEMO_OK] source=pit-pic vector=32 target_hz=100 elapsed_ticks=5
+```
+
+第一行来自 `airi_timer_init()`，此时还没有执行最后一道 `sti`。第二行来自 `airi_timer_demo()` 的等待结束处。它显示 `ticks - start` 达到了 5，只有 `airi_timer_interrupt()` 处理真正交付的向量 32 才会增加这个计数。下一次运行也可能略大于 5。
 
 <a id="masked-timer"></a>
 
@@ -451,7 +478,7 @@ else:  # 没有抛错意味着被屏蔽的设备竟完成等待。
 PYMASK
 ```
 
-同一天的故障记录在 pic_mask=0xff 后超时，没有 TIMER_DEMO_OK/READY；检查器拒绝这次启动并结束 QEMU。普通构建的对象目录与宏独立，重新运行 normal 时仍采用 0xfe。
+实际运行故障镜像时，`artifacts/boot-timer-masked/serial.log` 打印了同一个除数以及 `pic_mask=0xff`。随后等到超时，没有出现 `TIMER_DEMO_OK`，主机观察器结束了该次 QEMU。切回 normal 重新运行时，它从自己的产物目录载入镜像，仍用 `0xfe` 交付时钟。
 
 正常版收不到 IRQ 时，可以沿三层通路分别看状态。K12 已建立的 QMP 控制连接可通过 `human-monitor-command` 调用 QEMU 的 `info irq` 看设备请求，`info pic` 看控制器，`info registers` 看 CPU，再用 `info lapic` 核对路由。CPU 的 IF=1、HLT=1 表示它正在允许中断的暂停状态；PIC 的 IRR 保存待处理请求，位 0=1 表示 IRQ0 已到达控制器；IMR 为 0xfe 才允许交付这一路。若本地 APIC 仍然启用，且 LVT0 为 masked ExtINT，要继续核对是否实际执行了本章关闭本地 APIC 的初始化。历史首版记录正是在这处路由阻断，修正后才开始增加 ticks。
 

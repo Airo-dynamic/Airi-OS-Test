@@ -2,7 +2,7 @@
 
 K19 的任务 1 换到任务 2，只改变当前调用链。两者仍能读写内核地址、操作设备；如果某个任务写坏另一份栈，换栈机制不会阻止它。现在需要让一段程序可以计算、保存自己的数据，却不能任意访问内核。我们把它放到 ring3，也就是处理器检查访问权限的用户态。
 
-程序仍要输出文字，但它已不能自己操作 UART。它执行 int80 请求内核代办：先由硬件进入受保护的入口，内核检查调用号和整个用户缓冲区，再把结果交回用户现场。直接执行特权指令或读取内核页，则走用户故障路径，只结束这一次运行。因而本章同时建立两项关系：页表限制程序能访问什么，系统调用允许它怎样请求受控操作。
+程序仍要输出文字。这里让新程序先请求内核打印 `[USER_HELLO] ring3 via int80`。用户代码用 `int $0x80` 发出请求，CPU 进入我们登记的内核入口。内核读出用户提供的地址和长度，检查整段内存，再复制到自己的缓冲区交给 UART。稍后让同一份程序用 `0x70000ffc` 请求写出八个字节，其中后四个字节越过栈末尾，内核应返回 `-14`，而程序仍能继续运行。
 
 本节顺序运行四个受控演示：正常输出与两次非法缓冲区请求、用户cli、直接读取内核页、携带不规范RSP进入系统调用。结束后仍回启动栈与串口，所有临时页和表恢复。当前每次只有一个用户上下文，没有多进程轮转、fork、exec或ELF解析。程序字节由我们写的汇编产生，尚不把这段固定映像称为ELF装载器。
 
@@ -694,7 +694,7 @@ void airi_serial_write_bytes(const void *bytes, size_t count) { // 当前串口�
 
 其他三段分别执行cli、直接读确实已映射的内核请求页、用不规范RSP执行系统调用。前两者应得到用户GP和保护PF；最后一种由返回前检查拒绝，不能让坏现场在ring0的iretq处引发内核GP。
 
-**新建 `labs/airios/probe.S`。** `.ascii`只存实际字节，标签差给长度，不依赖C字符串终止。
+**新建 `labs/airios/probe.S`，先写用户程序的首次调用和两次失败请求。后面再接上时钟和退出。**
 
 <!-- write: labs/airios/probe.S -->
 ```asm
@@ -725,6 +725,16 @@ airi_user_probe_start: /* 映像内引用用RIP相对；固定布局的测试地
     int $0x80 /* 必须整段拒绝，不提前输出前四字节。 */
     cmpq $-14, %rax /* 边界跨页也必须返回-EFAULT。 */
     jne 9f /* 不能只查起点。 */
+```
+
+### 用户程序等两次真实计时，再提交退出码
+
+第一次 `getpid` 已经得到 1，两次错误请求也分别读到 `-14`。现在用调用号 5 读取 `ticks`，把这一次的值存入 RBX。用户程序在编号 2 的循环里执行一段指令，再用同一调用号重读。值的差还不足 2 时，分支 `jb 1b` 让它回到外层循环；至少处理两次 IRQ 后才打印第二条成功消息。最后由调用号 2 请求退出，退出码是 RDI 中的 0。
+
+**继续追加时钟观察、正常退出和两个消息的字节，完成第一份映像。**
+
+<!-- append: labs/airios/probe.S -->
+```asm
     movq $5, %rax /* 读取当前实际时钟tick。 */
     int $0x80 /* 这里只返回数值，不阻塞。 */
     movq %rax, %rbx /* 保存用户态等待基准。 */
@@ -796,7 +806,7 @@ airi_user_rsp_bad_end: /* 第四段映像右端。 */
 
 finish先恢复长期内核根，把结果写进保留的启动现场，返回该现场指针。此时仍在用户内核栈上，不能释放它。iretq真正回到启动栈后再cleanup，销毁不活动用户表、归还代码和用户栈数据页，最后释放内核栈区域。每次都比较前后页池与堆快照，防止把进程隔离建立在不断泄漏资源上。
 
-**新建 `kernel/process/user.c`。** 当前是单上下文顺序演示，不是已实现fork/wait的进程调度器。
+**新建 `kernel/process/user.c`，先写保存本次地址空间、栈和身份的对象。**
 
 <!-- write: kernel/process/user.c -->
 ```c
@@ -823,6 +833,16 @@ extern const uint8_t airi_user_probe_start[], airi_user_probe_end[]; // 链接�
 extern const uint8_t airi_user_load_bad_start[], airi_user_load_bad_end[]; // 用户直接读取内核映射的硬件权限验证。
 extern const uint8_t airi_user_rsp_bad_start[], airi_user_rsp_bad_end[]; // 不规范返回栈必须由内核拒绝。
 extern const uint8_t airi_user_bad_start[], airi_user_bad_end[]; // 特权指令故障的第二个映像。
+```
+
+### 先走完用户缓冲的页，再复制字节
+
+`copy_user()` 拿到的是内核准备的输出数组、用户地址和请求字节数。对于刚才的 `0x70000ffc`，第一轮从有效的栈页末尾计算出 `part = 4`，只让 `done` 前进，没有向内核数组写数据。第二次查询的地址变成 `0x70001000`，查表失败后立刻返回 `false`。只有第一轮让 `done` 达到完整长度，才开始下一轮取物理地址，通过内核直接映射复制所有已核对的字节。
+
+**追加用户缓冲区的检查与复制。**
+
+<!-- append: kernel/process/user.c -->
+```c
 static bool copy_user(void *output, uint64_t address, size_t bytes) { // 只接受本进程低半区且每页USER的完整范围。
     if (address >= AIRI_USER_LIMIT || bytes > AIRI_USER_LIMIT - address) // 先排除右端溢出与内核地址。
         return false; // 不触碰传入地址。
@@ -850,7 +870,7 @@ static bool copy_user(void *output, uint64_t address, size_t bytes) { // 只接�
 
 copy_user 已能把整个用户范围变成本次内核副本。用户结束或故障还要选择一份继续执行的现场：finish 先在当前用户内核栈上切回长期根，再把结束码放进保存的启动现场 RAX，交回其指针；这里尚未释放栈。
 
-**继续追加结束交接与系统调用分派：**
+**继续追加退出和陷入分派的开头，后面接系统调用处理。**
 
 <!-- append: kernel/process/user.c -->
 ```c
@@ -878,6 +898,16 @@ struct airi_trap_frame *airi_user_trap(struct airi_trap_frame *f) { // C只在�
         airi_log("[USER_FAULT] pid=%u vector=%llu error=0x%llx rip=0x%llx cr2=0x%llx", process.pid, (unsigned long long)f->vector, (unsigned long long)f->error, (unsigned long long)f->rip, (unsigned long long)(f->vector == 14 ? airi_trap_fault_address() : 0)); // 实际CPL3故障信息。
         return finish(-(128 + (int)f->vector)); // 自有教学退出编码，不宣称Linux wait ABI。
     }
+```
+
+### 把内核决定的结果写回保存的 RAX
+
+进入下面的分支时，`f` 指向 CPU 和汇编留在内核栈上的这次用户现场。`f->rax == 1` 说明要执行 `write`。若 `copy_user()` 因跨页返回假，这里将 `-14` 写到 `f->rax`，不进入串口发送分支。随后将同一个现场交给 `airi_user_resume()` 检查，汇编恢复保存的 RAX；用户紧接在 `int $0x80` 后面的比较才读到这个错误。若调用号为 2，函数直接交给 `finish()`，由它选择要恢复的启动现场。
+
+**继续追加系统调用处理与返回检查，闭合 `airi_user_trap()`。**
+
+<!-- append: kernel/process/user.c -->
+```c
     if (f->rax == 1) { // write(fd, pointer, bytes)，目前仅串口stdout/stderr。
         char buffer[256]; // 内核栈有界副本，不借用户缓冲给后续异步执行。
         if (f->rdi != 1 && f->rdi != 2) // 当前没有通用FD表。
@@ -1152,7 +1182,7 @@ CFLAGS := --target=x86_64-unknown-none-elf -std=c11 -O2 -g -Wall -Wextra -Werror
 ./airios test  # 六种启动与真实输入必须在所有用户演示后继续成立。
 ```
 
-既有检查点在同一 QEMU 中的四次用户运行分别记录：
+一次本章重建后的 QEMU 启动顺次运行四份用户映像，取得以下结果。
 
 - pid1 输出 USER_HELLO、USER_POINTERS_OK，正常退出 0，并记录多次 user_ticks。
 - pid2 在用户 cli 处得到 GP13。

@@ -1,6 +1,6 @@
 # T03 · 核对参考工程，并分别记录路线位置
 
-T01写出了重建器，T02保护了导出和完整快照。现在把它们接到已经存在的`./airios`入口：你可以只列主线、读取一章、在新目录复现，或者分别记录内核与GUI停留的位置。记录位置只保存你的选择，不根据运行成功推定掌握，也不会改写自己的源码。
+T01 已经能够在新目录重建 K13，T02 又为生成结果记录了来源，并保护已经编辑过的快照。现在把这些操作接到日常入口 `./airios`。例如在串口路线写到 02 后，可以记录这个停留点；另一天在 Linux 路线记录 L01，内核路线仍停在 02。维护参考工程时，还可以用另一个动作核对全部正文能否重建该工程的现有源码。
 
 <a id="tool-navigation"></a>
 ## 先核对内容，再核对跳转位置
@@ -145,6 +145,16 @@ def main(argv=None):  # 统一入口可以显式传入后续参数。
     lab = actions.add_parser('lab')  # 保留已有主机观察入口。
     lab.add_argument('name', choices=LABS)  # 未声明实验在解析阶段拒绝。
     args = parser.parse_args(argv)  # 一次取得当前动作和对应参数。
+```
+
+### 读取一章、复跑一条路线，或者只记下当前位置
+
+例如 `./airios learn show 02` 从清单取出 02 的正文路径并打印。若改为 `learn check 02`，同一编号则交给 `replay()`，在临时目录下从 00 重建到 02，并执行章中标注的命令。即便这次命令通过，学习者的位置也要由另一个 `progress --record` 动作明确写入。
+
+**继续在 `main()` 中追加分派。**
+
+<!-- append: scripts/learning.py -->
+```python
     if args.action == 'list':  # 按清单顺序列出路线与前置。
         for item in nodes.values():  # 不使用全局课程编号排序。
             if args.track and item['track'] != args.track:  # 过滤只影响显示。
@@ -193,7 +203,7 @@ if __name__ == '__main__':  # 导入模块只建立定义。
 
 这些子进程观察检查主机等待工具，UART启动仍需要真实guest记录。未安装GUI时，组合用例使用`skipTest`明确报告跳过；进度独立性则用core与linux两条路线检查，不要求先写图形代码。
 
-**新建`scripts/route_test.py`：** 所有写入都在标准库临时目录中，不操作个人学习目录。
+**新建 `scripts/route_test.py`，先写主线与图形组合，以及异常依赖声明的检查。全部写入位于临时目录。**
 
 <!-- write: scripts/route_test.py -->
 ```python
@@ -238,6 +248,16 @@ class Routes(unittest.TestCase):  # 这些是作者工具检查，不是学习�
         with self.assertRaisesRegex(RuntimeError, 'Duplicate'):  # 在排序前拒绝。
             course.ordered(['A'], data)  # 不生成重复快照。
 
+```
+
+### 核对已有目录和个人位置的保护
+
+接下来让临时目录分别承担教学来源、旧快照和个人进度三种角色。旧快照的例子先将 `source.txt` 的原始内容登记进索引，确认可以读取；之后改成 `learner edit`，同一次检查必须拒绝交接，并能读回修改后的文字。进度的例子调用真实的 `learning.main()`，依次写内核位置和另一条路线，再从磁盘读回两个键。
+
+**继续在 `Routes` 类中追加目录与进度检查。**
+
+<!-- append: scripts/route_test.py -->
+```python
     def test_route_export_outside_source(self):  # 防止将docs复制到自己的子目录。
         import snapshots  # 使用真实导出入口的位置保护。
         with tempfile.TemporaryDirectory() as directory:  # 夹具不触碰真实工程。
@@ -270,6 +290,16 @@ class Routes(unittest.TestCase):  # 这些是作者工具检查，不是学习�
                 value = json.loads((Path(directory) / 'artifacts/learning-progress.json').read_text())  # 读取实际磁盘结果。
                 self.assertEqual(value, {'core': '02', track: second})  # 两项都保留，不产生掌握评分。
 
+```
+
+### 用失败的子进程验证等待结果
+
+最后还要区分无法导出的目录和导出后运行失败的程序。下面先验证目录越界、已有目录和失效链接都被拒绝。随后将启动命令指向两个可控的子进程，仍用 `boot.check()` 里的真实等待循环：一个立即退出，一个到达截止时仍未输出标记。两次都应报告对应失败，超时的那个也要被结束并回收。
+
+**追加剩余检查和脚本入口。**
+
+<!-- append: scripts/route_test.py -->
+```python
     def test_write_boundaries(self):  # 教程编辑动作不能越过导出目录。
         for name in ('../outside.py', '/tmp/outside.py', './a.py', 'a//b.py', '.'):  # 上级跳转与绝对路径分别拒绝。
             with self.assertRaisesRegex(RuntimeError, 'Unsafe'):  # 错误需在写入前发生。
@@ -314,7 +344,7 @@ diff中的每个`@@ ... @@`开头是一块变更及其邻近上下文。`findite
 
 正文用`<!-- covers: 块身份 -->`把差异项定位到说明。audit先按同一SHA重算完整清单，拒绝被删改的输入，再收集各Markdown文件中的covers位置。`found.setdefault(key, [])`取得这个身份已有的路径列表，首次出现时先创建空列表，随后append当前文档路径。一个身份没有位置就是missing，出现多次就是duplicate；标记只能证明位置对应，说明是否正确仍需结合变更阅读。新增特殊脚本还要进入T01的完整文件盘点，生成资产继续保留配方与许可。
 
-**新建`scripts/tutorial_coverage.py`：** inventory生成固定差异清单，audit核对这份清单与正文标记。
+**新建 `scripts/tutorial_coverage.py`，先写从固定提交取得差异清单的过程。**
 
 <!-- write: scripts/tutorial_coverage.py -->
 ```python
@@ -366,6 +396,16 @@ def inventory(repo, base, target, name):  # 固定两个比较端点，为每个
     return {'schema': 1, 'name': name, 'base': before, 'target': after, 'items': records}  # 交回格式版本、清单名称、固定端点及全部块记录
 
 
+```
+
+### 先复算原差异，再核对标记出现的位置
+
+例如清单里有 `p2-001-002`，先由 `inventory()` 重新取得这一块的内容摘要，确认磁盘清单确实来自指定的两个版本。然后扫描正文。第一次遇到这个标记时，`found.setdefault()` 给它建立路径列表，随后放入本次文件名。同一块标记出现两次就得到两项，即使在同一文件里也能报告重复。若一直没找到这项，便将它放入遗漏列表。
+
+**继续追加差异清单检查与命令行入口。**
+
+<!-- append: scripts/tutorial_coverage.py -->
+```python
 def audit(repo, manifest, documents):  # 重算固定差异，随后核对每个块的正文覆盖标记
     # Recompute the entire immutable diff; changed inventory cannot silently omit a file/hunk.
     empty_tree = git(repo, 'hash-object', '-t', 'tree', '--stdin', data=b'').decode().strip()  # 求出本仓库使用的空目录树对象身份
@@ -418,15 +458,18 @@ if __name__ == '__main__':  # 直接执行此文件才进入命令入口，作�
 
 ## 在当前实现上核对，并观察路线记录
 
-内容、导航和位置已经各自有了消费者。最后先运行作者工具自身的观察，再从同一入口核对已安装路线和读取目录；位置写入则已经由临时目录中的 progress 测试覆盖。`learn list --track core`只改变列表显示，不改变源码或图形记录。检查点JSON和教程来自T01已经接入的同一份资料；若来源不符，报告具体节点或文件，不继续运行后面的命令。
+先在学习目录运行路线观察。临时目录里的例子先把内核位置写成 02，再写 Linux 位置 L01，应该能在第二次输出中看到两个键。命令 `learn list --track core` 读取 T01 接入的清单，显示内核节点和依赖；它不写位置。
+
+最后的 `docs-check` 要检查完整的参考工程。刚写到 T03 时，学习目录可以列出清单上的 K68，却还没有写到这些后续源码。如果在这里直接运行 `./airios docs-check`，检查器会在比较实际文件与 `owned` 清单时报告 `Owned source inventory differs from the tutorial manifest`。因此下面先运行学习目录下的工具观察，最后用 T01 指定的参考工程入口核对完整来源。检查报告会留在被检查工程的 `artifacts/docs-check.json`。
 
 <!-- run -->
 ```sh
 set -eu  # 任一检查失败就停止，不能让最后的列表成功掩盖前面的错误。
 python3 scripts/route_test.py  # 真实调用工具保护与失败路径；无GUI时明确记录skip。
-./airios docs-check  # 核对当前所有已安装源码、命令、链接和画像位置。
 ./airios learn list --track core  # 只显示内核集合和其前置。
 python3 scripts/tutorial_coverage.py --help  # 核对差异工具的实际参数入口，不把help当语义验收。
+airios_reference="${AIRI_TUTORIAL_SOURCE:-$HOME/Projects/Airi-OS-Test}"  # 沿用 T01 的资料来源，在完整参考工程查正文与实现。
+"$airios_reference/airios" docs-check  # 按参考工程自己的源码清单检查完整实现与文档导航。
 ```
 
-此时内核主线仍通过`./airios build`和`./airios test`独立工作；安装GUI后才增加图形清单及其命令。后续主线或GUI新增检查点，要同步对应完整源码、文档、画像和累计摘要，各自保持自己的文件归属。你可以今天推进内核、另一天再继续GUI，不需要为了记录一个位置先写完整桌面。
+在只写到主线的学习目录中，路线观察会跳过依赖 GUI 的一项，其余仍会执行。若最后报找不到参考工程入口，先核对 T01 使用的 `AIRI_TUTORIAL_SOURCE`。入口存在却报告检查点摘要不符时，从终端给出的节点回查该版本的正文和清单。

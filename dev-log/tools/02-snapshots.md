@@ -1,6 +1,6 @@
 # T02 · 固定导出来源，并安全替换完整快照
 
-T01已经能从正文重建K13。现在要把一个版本留作对照：参考工程继续修改后，记录仍能说明它来自哪里；再次生成时，也不能把你改过的快照当缓存删掉。导出器因此承担两件不同的事：固定输入，保护输出目录。
+T01 已经能将 K13 重建到新目录。现在想把这份对照多留一段时间。即使参考工程随后继续推进，也可以从快照中的记录找到当时的来源。如果已经在某个快照上写过代码，再次生成 `HISTORY` 时应先发现这些修改并停止。为此，生成器在开始前记住本次读取的正文版本，交接目录时再核对旧快照里的文件。
 
 <a id="snapshot-git-model"></a>
 
@@ -228,7 +228,7 @@ GUI相对00的差异必须全为新增路径，而且不能抢占主线`owned`�
 
 允许材料包括课程正文、元数据、说明、外部协议和字体资产。除了锁定字体与配方生成的图集，内核、前端应用和Python脚本实现都不从文件树直接送入学习版本；真正的实现仍由写入、追加与精确替换动作产生。自己使用任意Git历史时，可以采用章末的无Git资料观察方式，继续调用同一导出函数。
 
-**追加输入白名单和固定视图：**
+**追加允许读取的资料和普通源码包的固定过程。下面还有带 Git 历史的分支，写完它们再运行。**
 
 <!-- append: scripts/snapshots.py -->
 ```python
@@ -259,6 +259,16 @@ def frozen_view(destination):  # 每次导出都固定一次材料，普通源�
             if path.read_bytes() != files[str(path.relative_to(ROOT))][0]:  # 并行编辑不能产生混合版本。
                 raise RuntimeError('Teaching inputs changed during export')  # 留原目录不动，重新检查后再导出。
         sources['documents_sha256'] = content_hashes(files)  # 普通归档用内容身份，不冒称固定Git提交。
+```
+
+### 从已保存的分支树取得本轮材料
+
+对于带 Git 历史的完整参考工程，下面改为从已经保存的提交取得文件。例如本轮从主线终点取得 `.codex/teaching/checkpoints.json`，之后选 K13 再由其中的 `requires` 找到前置正文。若另外有图形来源，先确认它从同一 00 分支出来，并且只添加自己的路径，才将其声明纳入这份临时输入。临时目录写完以后，重建始终读取这里的材料。
+
+**继续追加 Git 来源分支和固定视图的写入。**
+
+<!-- append: scripts/snapshots.py -->
+```python
     else:  # Git参考工程从明确提交对象读取。
         if git('status', '--porcelain').strip():  # 未提交内容不能混称已提交来源。
             raise RuntimeError('Snapshot export needs a clean committed reference tree')  # 在写学习目录前失败。
@@ -403,7 +413,7 @@ stage 已完整构造，才允许旧路径暂时离开正式位置。交接先�
 
 被编辑快照触发拒绝时，先把修改版移到单独学习目录，再重新生成。工具不丢弃也不合并这些编辑；文件锁只排除另一个生成器，不阻止编辑器修改文件，所以交接前和移开后仍需核对摘要。
 
-**追加持锁后的构造、交接与直接执行入口：**
+**先追加持锁后的生成过程，直到新树及其索引全部写好。**
 
 <!-- append: scripts/snapshots.py -->
 ```python
@@ -423,6 +433,16 @@ def generate_locked():  # 调用者已经排除了两个生成器互相覆盖。
             (stage / 'README.md').write_text('# 完整路线快照\n\n' + ''.join(f'- [{row["id"]}]({row["directory"]}/README.md)\n' for row in rows))  # 导航指向已生成目录。
             hashes = {str(path.relative_to(stage)):hashlib.sha256(path.read_bytes()).hexdigest() for path in stage.rglob('*') if path.is_file()}  # 不将index自己的摘要写进自身。
             json_file(stage / 'index.json', {'generator':GENERATOR,'checkpoints':rows,'files':hashes})  # 下一次用这些字节识别用户编辑。
+```
+
+### 在最后一次核对之后交接正式目录
+
+`stage/index.json` 现在记录新树中的全部文件摘要，旧的 `HISTORY` 仍在原位置。第二次 `check_previous(target)` 用旧索引查一遍原树，这次可以发现生成中途才写入的个人修改。通过后，将旧树移到备用目录的 `previous`，再将 `stage` 放到 `HISTORY`。如果第二次移动没成功且正式位置仍空着，恢复分支会尝试把 `previous` 放回去。实际遇到目录错误时，先查看报错位置及备用目录，确认旧树在哪，再处理该次失败。
+
+**继续追加交接、恢复和最终入口。**
+
+<!-- append: scripts/snapshots.py -->
+```python
             check_previous(target)  # 构造期间用户若编辑旧树，不能用开头的检查结果覆盖它。
             backup = Path(tempfile.mkdtemp(prefix='.airios-history-backup-', dir=ROOT))  # 旧树移到不会被TemporaryDirectory自动清除的位置。
             previous = backup / 'previous'  # 恢复失败时这里的内容仍保留。

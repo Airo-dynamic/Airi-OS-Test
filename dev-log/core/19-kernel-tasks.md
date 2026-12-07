@@ -115,7 +115,7 @@ bool airi_memory_region_free(struct airi_kernel_region *region) { // 调用前�
 
 这里只保存六个通用寄存器，是因为 yield 主动通过普通 C 调用进入。编译器知道调用后 RAX、RCX 等调用者保存寄存器可能改变，需要跨调用存活的值会安排在栈或被调用者保存寄存器中。汇编保存 RBP、RBX、R12–R15 并记录 RSP，就继续履行这份约定；返回地址已经由 call 保存。K14 的异常可以发生在任意指令处，编译器没有提前安排一次普通调用的机会，因此必须保存全部通用寄存器，两个范围不能互换。
 
-**新建 `kernel/arch/x86_64/switch.S`。** 后半段坏栈入口只用于独立故障镜像，正常任务交接不执行它。
+**新建 `kernel/arch/x86_64/switch.S`，先写两个有效任务栈之间的切换。**
 
 <!-- write: kernel/arch/x86_64/switch.S -->
 ```asm
@@ -139,6 +139,16 @@ airi_context_switch: /* rdi指向旧任务的RSP槽，rsi是新任务已保存�
     popq %rbp /* 恢复目标调用链的帧指针。 */
     ret /* 弹出目标任务之前的返回地址，首次则进入trampoline。 */
 .size airi_context_switch,.-airi_context_switch /* 记录符号长度。 */
+```
+
+### 故意将下一次写栈放到保护页内
+
+稍后为任务 1 建立的第一段映射从 `0xffffe00000006000` 开始，下面留了一页空洞。故障镜像传入的是这个起点。将它写入 RSP 后，紧随其后的 `pushq $0` 先减去 8，再尝试写入 `0xffffe00000005ff8`。这会迫使 CPU 在已经不可用的栈上交付页故障，并最终从双重故障的 IST1 备用栈进入报告函数。
+
+**继续追加独立的保护页探针，完成汇编文件。**
+
+<!-- append: kernel/arch/x86_64/switch.S -->
+```asm
 .global airi_stack_guard_fault /* 作者故障镜像用坏栈触发双重故障。 */
 .type airi_stack_guard_fault,@function /* 这是不返回的特定演示函数。 */
 airi_stack_guard_fault: /* rdi为映射栈下方保护页的上边界。 */
@@ -227,7 +237,7 @@ void airi_task_yield(void) { // 只有正常内核调用主动进入，不从时
 }
 ```
 
-yield 已能保存旧调用并从目标调用继续。首次任务还没有旧返回地址，下面的 trampoline 与 spawn 共同准备它：spawn 先建完整四页栈，再按六次 pop/ret 的消费顺序摆槽；状态最后才变成 RUNNABLE。
+从创建任务 1 的调用看，`spawn(1, worker)` 为它找到了 `0xffffe00000006000` 起的四个虚拟页，所以初始栈顶为 `0xffffe0000000a000`。下面预留八个八字节槽。写入后 `tasks[1].rsp` 指向 `0xffffe00000009fc0`，第一次切换时从这里弹出六个初始寄存器，接着由 `ret` 取出 `trampoline`。直到这些槽和 `entry` 都有效，任务才变为 `RUNNABLE`。
 
 **继续追加首次入口和创建：**
 
@@ -576,12 +586,19 @@ def run(cmd):  # 所有统一入口外部命令都从同一根目录执行。
 ./airios test  # 实际运行主机边界、六个启动配置、三条设备输入。
 ```
 
-正常结果应有六条 TASK_STEP：id 在 1、2 间交替，每个任务 round 从 0 到 2，local 分别保持 107、207。既有检查点记录中，随后出现 `[TASK_DEMO_OK] order=121212 separate_stacks=2 reclaimed=1` 并继续 READY。free 与 heap_free 回到创建之前，包含新分支空页表的回收；只有日志交错而资源未恢复，仍不能算本次生命周期完成。
+在 `artifacts/boot-normal/serial.log` 找六条 `[TASK_STEP]`。实际运行中前四行如下。任务 1 第二次写出的轮数是 1，说明它继续了第一轮暂停的循环，并从自己的栈读回同一个 107。
+
+```text
+[TASK_STEP] id=1 round=0 stack_local=107
+[TASK_STEP] id=2 round=0 stack_local=207
+[TASK_STEP] id=1 round=1 stack_local=107
+[TASK_STEP] id=2 round=1 stack_local=207
+```
+
+第三轮过后，启动任务在自己的栈上完成回收，才写出 `[TASK_DEMO_OK] order=121212 separate_stacks=2 reclaimed=1`，然后继续发布启动就绪。若交错输出完整但这行缺失，查看它之后的错误，区分任务的状态未结束和回收后统计没有恢复。
 
 stack-guard 的既有记录中，栈映射起点为 `0xffffe00000006000`，push 写到下面八字节 `0xffffe00000005ff8`，CR2 记录该地址，最终报告 `vector=8 error=0x0` 并 PANIC。这组地址来自该检查点固定布局，故障 RIP 则会随源码布局移动，应配合同次 ELF 定位。记录证明 DF 的 IST 接管，没有证明普通 PF 能在坏栈上返回。
 
 在 `airi_context_switch` 断点处，`x/8gx $rsp` 先显示 call 留下的返回位置；单步六次 push 后，处理器 RSP 已指向压好的现场；再执行 `movq %rsp,(%rdi)`，旧任务的 rsp 字段才更新为这个位置。换入新 RSP 后，同一个 `$rsp` 表达式读取的已经是另一块映射。第一次 ret 进入 trampoline，后续 ret 回到目标任务上次的 switch 返回位置。暂停时分别查看 `tasks[1].rsp` 与 `tasks[2].rsp`，可沿独立栈找到不同 local。
 
-本次切换共享 CR3，只换执行现场，没有切换进程地址空间。它与用户空间 fiber 都包含保留调用链、换栈继续，但还不是 Linux 线程或 BOSS bthread 的完整实现。时钟仍在计数，IRQ 只改 ticks 并发送 EOI，不调用 yield；后续用户态抢占会在完整中断现场边界选任务，内核仍不可抢占。
-
-后续等待机制还需要区分能运行与正在等待：谁保存继续位置、谁在事件发生后唤醒、谁在借用结束后回收资源。BOSS 的条件变量和 bthread 等待也需要这些关系；一个回调函数本身并没有描述执行栈与资源寿命。
+本次两个任务共享 CR3，换过去的是继续执行所需的栈和寄存器。时钟仍在计数，IRQ 只改 `ticks` 并确认 EOI，任务之间仍只在主动调用 `airi_task_yield()` 时交接。下一章让用户程序以较低权限运行，内核除了接过寄存器和栈，还要决定本次访问使用哪一份地址空间。

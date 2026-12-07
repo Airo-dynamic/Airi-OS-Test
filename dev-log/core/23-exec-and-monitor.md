@@ -1,6 +1,6 @@
 # K23 · exec 先准备新映像，再保留 PID 提交替换
 
-fork 已让孩子继续旧程序中的一条分支，但控制台以后要运行的是用户选定的另一份程序。重新 fork 并不能完成这项变化：孩子仍有旧代码、旧堆和旧返回位置。exec 因而保留这个孩子的身份，换掉它将执行的用户映像。这里最重要的是替换顺序：找不到程序、名称指针坏、ELF损坏或资源不够时，旧进程必须还能继续；只有新空间完整后，才切根并放弃旧用户页。成功之后PID和父子关系保持，用户RIP/RSP却从新_start和新栈开始。
+K22 的父进程可以用 `fork` 让孩子从同一条调用之后继续，并用孩子的 PID 等待结果。现在让这个孩子改去执行另一份程序 `worker`。父进程仍按原 PID 等它，孩子却要从 `worker` 的 `_start`、初始栈和数据开始。用户代码通过 `airi_exec("worker")` 请求这样的替换。只要新程序还没准备完整，就要保留旧程序的页和返回位置，好让它在查找或装载失败后继续运行。
 
 本节的孩子先把堆值改99，调用缺失名称得到−2，再调用八字节坏ELF得到−8，两次都核对旧值与PID不变。随后exec worker，成功不返回旧调用；worker核对新argv、初值、BSS和零填充堆，再退出23，父仍用原孩子PID取得状态。串口同时接入programs和run NAME，坏文件或普通非零退出不能停止控制台。
 
@@ -11,11 +11,11 @@ fork 已让孩子继续旧程序中的一条分支，但控制台以后要运行
 
 孩子传入 worker 时，名称字符串还在即将被替换的旧用户页中。若清掉旧页后才查名称，读取的已经是失效借用。exec 先把用户名称逐字节复制到 64 字节内核数组，检查每页可读和终止零，后面不再借用旧用户字符串。目录当前只有hello、processes、worker和明确损坏的broken，不是完整文件系统。未找到名称返回−2，未终止返回−36，坏指针返回−14；旧控制块和返回现场尚未改动。
 
-名称已取得内核副本，旧程序仍在运行。此时需要试着建好新映像，同时保留失败后回到原调用点的可能。prepare_elf 现在返回 0、−8 或 −12，分别表示成功、格式不支持、资源失败。exec给它一个局部next所有者，并要求不另建内核栈；构造器只创建新的用户根、段、用户栈和initial寄存器值，不覆盖正在运行的旧f。所有失败都只清理next，返回旧用户系统调用的下一条指令。
+以孩子对 `broken` 的尝试为例。内核已经把名称复制到自己的数组，目录也找到了对应项，所以会将其中的八个字节交给 `prepare_elf()`。解析器连完整 ELF 头都读不到，返回错误，装载函数以 `-8` 结束。此时旧页表仍在 CR3 中，系统调用处理器只要把错误写回旧现场的 RAX，孩子就可以从 `airi_exec()` 返回，检查旧堆里的 99。此阶段即使已有部分新页，也归临时对象 `next` 持有，由它的清理路径归还。
 
 next 已有完整段页、用户栈和初始寄存器以后，才进入提交。先把旧用户资源记在 old，让 next 接住原 PID、父 PID 和已运行计数，用户堆游标则重置为空。这个构造阶段没有另建内核栈，当前 exec 的 C 调用仍在旧栈上。
 
-提交因而明确转移这组栈：`next.stack=old.stack` 后清掉 old.stack，旧资源清理者便不再拥有它。再把 next.initial 的值复制到实际 f，让 next.frame 指向 f，避免当前控制块最后借着局部 next.initial。发布 next 到原槽之后，身份未变，待恢复的用户 RIP/RSP 已指向新入口和新用户栈。
+实际提交 `worker` 时，旧用户拥有的四个数据页从当前槽移到临时对象 `old`，新用户的五个数据页随 `next` 进入同一个槽。此时执行内核 C 的栈仍不可回收。通过 `next.stack = old.stack` 转交该区域的所有权，再清空 `old.stack`，旧资源清理者就只归还旧用户页和表。随后将 `next.initial` 的内容写入原来位于该栈上的现场 `f`，并让 `next.frame` 指回 `f`，这样恢复路径取得的是内核栈上已经改成新入口的寄存器。
 
 此时装入新 CR3，原内核栈仍由共享高半区映射支持，这次 C 调用可以继续。旧根已不活动，才 cleanup(old) 归还旧用户表和数据页；转移过的内核栈不在清理范围。最后公共返回消费同一 f，从新 _start 执行，旧 airi_exec 调用不再返回。硬件换根不变量若失败则停止内核，不能当普通装载错误回旧用户。
 
@@ -31,7 +31,7 @@ next 已有完整段页、用户栈和初始寄存器以后，才进入提交。
 <a id="launch-result"></a>
 ## 程序退出码与内核失败分开
 
-另一个区别发生在外层调用者：worker 正常退出 23，并不意味着内核启动它失败。原 run_one 把固定演示与启动放在一起。现在launch负责完整准备、运行和回收，只返回“能否启动”的错误，并把程序退出码、tick和调度计数复制到user_result；普通程序返回23也合法。run_one只用于作者的固定启动演示，在这些演示不符合预期时才PANIC。串口命令使用launch，坏ELF得到−8，旧命令循环仍能处理下一条输入。
+串口命令也要区分两种结果。输入 `run worker` 时，`launch()` 成功准备、运行并回收用户程序，向调用者返回 0，同时将程序自己的退出码 23 放入 `user_result.code`。输入 `run broken` 时，`launch()` 在准备阶段返回 `-8`，没有程序退出码可取。两种结果都交给控制台打印，打印完后会话可以接下一条命令。只有在内核固定启动演示里，`run_one()` 才要求结果等于预先写下的值。
 
 launch在成功和构造失败两条路径都核对页池与堆恢复。运行结束先复制必要数值，再清控制块，避免命令消费者拿着已回收进程指针。整个用户会话仍同步收拢，不提供并发命令客户端或通用远程协议。
 
@@ -233,6 +233,35 @@ struct airi_trap_frame *airi_user_resume(struct airi_trap_frame *f) { // 所有�
         f->rax = (uint64_t)-38ll; // -ENOSYS。
     return airi_user_resume(f); // 普通调用继续同一用户，仍检查RSP与标志。
 }
+```
+<!-- after -->
+```c
+    else if (f->rax == 6) // fork复制所有用户页与返回现场。
+        f->rax = (uint64_t)fork_current(f); // 父得到子PID，孩子自己的frame已经设为0。
+    else if (f->rax == 7) { // exec失败保留旧现场，成功已把f替换成新入口。
+        long result = exec_current(f); // 名称复制与新空间事务在不可抢占内核完成。
+        if (result < 0) // 只有失败才向旧用户调用返回错误。
+            f->rax = (uint64_t)result; // PID和旧地址空间仍保持。
+        return airi_user_resume(f); // 成功恢复新_start，失败恢复旧调用下一条指令。
+    } else if (f->rax == 8) // wait可直接回收或真的阻塞。
+        return wait_current(f); // 结果恢复到父同一次调用之后。
+    else if (f->rax == 9) // 申请零填充用户页。
+        f->rax = (uint64_t)allocate_user((size_t)f->rdi); // 不成功不前移堆游标。
+    else // 尚未提供的接口都明确拒绝。
+        f->rax = (uint64_t)-38ll; // -ENOSYS。
+    return airi_user_resume(f); // 普通调用继续同一用户，仍检查RSP与标志。
+}
+```
+
+### 让启动演示和串口命令取得各自需要的结果
+
+上一个窗口负责正在运行的孩子如何在 `exec` 中替换自己。下面的 `launch()` 从启动任务的栈运行整个用户会话，调用者可能是固定启动演示，也可能是输入 `run worker` 的控制台。它先取内存快照，准备失败时核对所有借用都已归还；成功进入用户态时，一直等整个会话回到启动栈才复制结果。原来的 `run_one()` 改为调用它并执行启动演示的断言。替换后，串口命令也能使用同一启动过程，却把 23 当作程序结果显示。
+
+**从原 `run_one()` 的定义开头定位下一处替换。**
+
+<!-- replace: kernel/process/user.c -->
+<!-- before -->
+```c
 static void run_one(const uint8_t *image, size_t bytes, const char *name, int expected, bool elf, bool require_ticks, bool require_scheduler) { // 每次会话从一个根用户开始，可以产生孩子。
     struct airi_memory_stats before, after; // 包括所有子根、数据页和两种栈。
     airi_memory_snapshot(&before); // 会话前真实空闲基准。
@@ -270,21 +299,6 @@ void airi_user_demo(void) { // 串口主线的真实用户边界与多进程回�
 ```
 <!-- after -->
 ```c
-    else if (f->rax == 6) // fork复制所有用户页与返回现场。
-        f->rax = (uint64_t)fork_current(f); // 父得到子PID，孩子自己的frame已经设为0。
-    else if (f->rax == 7) { // exec失败保留旧现场，成功已把f替换成新入口。
-        long result = exec_current(f); // 名称复制与新空间事务在不可抢占内核完成。
-        if (result < 0) // 只有失败才向旧用户调用返回错误。
-            f->rax = (uint64_t)result; // PID和旧地址空间仍保持。
-        return airi_user_resume(f); // 成功恢复新_start，失败恢复旧调用下一条指令。
-    } else if (f->rax == 8) // wait可直接回收或真的阻塞。
-        return wait_current(f); // 结果恢复到父同一次调用之后。
-    else if (f->rax == 9) // 申请零填充用户页。
-        f->rax = (uint64_t)allocate_user((size_t)f->rdi); // 不成功不前移堆游标。
-    else // 尚未提供的接口都明确拒绝。
-        f->rax = (uint64_t)-38ll; // -ENOSYS。
-    return airi_user_resume(f); // 普通调用继续同一用户，仍检查RSP与标志。
-}
 struct user_result { int code; unsigned ticks, switches, blocks; uint64_t fault_error; }; // 启动任务只取得数值，不借已回收控制块。
 static int launch(const uint8_t *image, size_t bytes, const char *name, bool elf, struct user_result *result) { // 可用于启动演示或串口命令，程序失败不等于内核失败。
     if (session_active) // 当前只有一个由启动栈收拢的用户会话。
@@ -849,9 +863,9 @@ static void system_info(struct airi_console *c) {  // 将启动身份和内核�
 ./airios test  # 六个启动配置与真实输入，包含程序成功、坏ELF和非零退出后继续输入。
 ```
 
-既有正常运行记录中，孩子 7先输出EXEC_FAILURE_OK，随后`[EXEC_COMMIT] pid=7 program=worker old_pages=4 new_pages=5`，新worker输出EXEC_WORKER_OK并退出23；父仍wait同一个7并保留值42。之后的抢占、进程表满和回收继续通过，最后P3_READY。PID受前置演示影响，保持身份的关系不依赖固定数字。
+本次 QEMU 日志中，孩子 7 先发出 `[EXEC_FAILURE_OK] old_image=alive pid=preserved`，再出现 `[EXEC_COMMIT] pid=7 program=worker old_pages=4 new_pages=5`。新的 `worker` 随后发出 `[EXEC_WORKER_OK]` 并以 23 退出。父仍从同一个 PID 拿到结果，检查自己的值仍是 42，接着完成其他进程观察。读日志时，关键是失败前后与成功提交的身份一致，实际 PID 可以变化。
 
-运行`./airios run`，输入programs、run hello、run processes、run broken、run worker、echo still-alive。对应结果为正常0、完整多进程0、装载错误−8、合法退出23以及后续echo；错误文件不停止内核。Ctrl-A后X退出QEMU。图形支线合入后也可在Terminal输入同样命令，已有观察主要以 UART 记录完整 stdout。
+运行 `./airios run` 后，在串口依次输入 `run broken`、`run worker`、`echo after-programs`。实际 UART 日志先写出 `cannot load broken: error=-8`，下一次提交又能输出 `program worker exited 23`，最后回显 `after-programs`。第一条结果从装载函数返回，第二条从成功运行后保存的用户退出码返回，最后的回显说明仍回到了同一个控制台会话。按 Ctrl-A 再按 X 可退出 QEMU。
 
 调试可以在exec_current开始、提交前和cleanup old前分别比较current->pid、space.root、frame->rip/rsp和stack句柄。失败时这些旧字段不变；成功后PID与内核栈不变，root和用户RIP/RSP已换，old.stack必须为空。不要把C结构赋值理解成自动引用计数，所有权转移由这段不可抢占的提交顺序明确完成。
 
