@@ -1,20 +1,30 @@
 # K15 · 把可用 RAM 交给明确的页面所有者
 
-异常路径已能报告坏指令，现在要取得一块可写且不会覆盖内核、加载器或显示设备的 RAM。启动地图告诉我们范围最初的用途，却不会在借出一页后自动改写；分配器必须另记运行状态，防止把同一页同时交给两个调用者。
+第 K14 章的内核启动后能从两次预定异常返回，再进入串口控制台。下一步要让这个内核从 RAM 中取出一块自己可以写的空间。我们希望在串口看到它借出两块不同的内存，在其中一块写入并读回一个数，再全部归还。归还后再次借到同一个地址，说明这块内存可以重新使用。
 
-本章借出两页，在第一项的真实 HHDM 别名写入并读回，再归还、复用，最后核对数量恢复。保留启动与异常设施，新增 pages 接口、算法、内存入口和主机边界观察，再接 Make/main；全部写齐后构建，不先要求堆、进程或图形。
+引导器已把本次开机的内存地图交给内核，保存在 `AiriBootInfo` 中。地图说一段物理地址在开机时可以使用。可如果启动代码刚从中借走一页，地图里的用途还是 `AIRI_MEMORY_USABLE`，下次仅凭地图选地址会把同一页再借出去。页池因此在内核里保存两项状态，一项记录哪些页归它管理，另一项记录哪些页还在别人手里。
+
+先用本章主机程序里的地址看懂分配。例如 `0x1000` 是池里能借出的第一项，紧随其后的 `0x2000` 存着内核。主机程序把它们当作整数推演哪一页能借。写好页池后，同一个算法会在 QEMU 启动的内核里读真实地图。那次得到的实际地址由串口给出，内核还会经过现有页表真的写读一次。两个观察都在 `K14` 的同一学习目录内完成。
 
 <a id="page-ownership"></a>
 
 ## 一页能不能分配，需要两种状态共同判断
 
-固定页大小 4096。地址除以 4096 得页号，页号乘回得到起点。usable 范围可能没对齐，例如 `[0x10003,0x14000)` 只有 0x11000、0x12000、0x13000 三个完整页；起点向上、右端向下取整，不能覆盖 0x10000 后的保留部分。
+这个池按 4096 字节一块分配 RAM，这样一块对齐的物理内存叫页帧。相邻页帧的起点是 `0x0000`、`0x1000`、`0x2000` 等。页帧号乘 4096 就得到物理起点。主机程序中的一段可用范围从 `0x10003` 开始，到 `0x14000` 为止，右端地址本身已在范围外。`0x10000` 那一页的前三个字节不在这段范围里，整页交出去会包含池没有拿到的字节，所以只选起点为 `0x11000`、`0x12000`、`0x13000` 的三页。
 
-地图归类以后，managed 位图标哪些页属于池，allocated 再标其中哪些已借出。每位一页，页号除 8 找字节、余 8 找位。managed=0 从未归池；1/0 可分配，1/1 已有所有者。归还只清 allocated，不把 reserved 变 usable，所以两张位图不能合并。页零始终保留，使返回 0 明确表示失败。
+一页的状态只需要一位。页号 `1` 的位置在数组第 `1 / 8 = 0` 个字节、按从低位起算的第 `1 % 8 = 1` 位。在 `struct airi_page_pool` 中，`managed` 的这一位表示 `0x1000` 归池管理，`allocated` 的同一位表示是否已经借出。不同状态会影响下一次调用。
 
-首版只覆盖低 1 GiB，两张位图约占 64 KiB 静态内核空间；固定机器为 256 MiB，高地址暂不使用并记录限制，无需先建堆存元数据。位图本身属于内核映像，初始化再排除相交内核页；BOOT_RECLAIM、ACPI、帧缓冲本轮仍保留。
+| `managed` | `allocated` | 下一次能否借出 |
+| --- | --- | --- |
+| 0 | 0 | 跳过，这页从未交给池管理 |
+| 1 | 0 | 可以借出，例如初始的 `0x1000` |
+| 1 | 1 | 跳过，这页已有使用者 |
 
-**新建 `include/airi/pages.h`。** 返回物理页起点，尚不是可直接读取的 C 指针。
+归还 `0x1000` 将 `allocated` 清成 0，`managed` 仍为 1。想归还从未纳入池的 `0x2000` 时，检查 `managed` 就会拒绝。物理页 0 始终保留，借页函数可以用返回值 0 表示未取得页。
+
+首版索引低 1 GiB，每张位图有 `1 GiB / 4096 / 8 = 32 KiB`，两张合计 64 KiB，放在内核静态空间。固定的 QEMU 机器有 256 MiB 内存，实际哪些位置进入池仍由地图和保留范围决定。引导器待回收区域 `BOOT_RECLAIM`、ACPI 和帧缓冲在这一版均留在池外。初始化还会额外排除与内核映像相交的页，其中包含位图自身占用的内存。
+
+用 `mkdir -p kernel/mm` 准备新增的内存实现目录，在已有 `include/airi` 下新建 `pages.h`。接口用 `uint64_t` 传递物理页起点，稍后在内核演示中才把它换成可访问的指针。
 
 <!-- write: include/airi/pages.h -->
 ```c
@@ -38,17 +48,9 @@ void airi_memory_init(const AiriBootInfo *info); // 在真实 guest 上建立页
 
 <a id="page-allocate"></a>
 
-## 分配先占位，再把地址交给调用者
+## 从启动地图建池，再登记借出和归还
 
-初始化先验证地图，位图清零，只纳入完整 usable 页，再排除零页和相交内核页，形成 total/free。验证已经限制排序、重叠和加法；本实现还在计算前调用它，不借坏地图建池。向上对齐时起点已小于 1 GiB，加 4095 不会回绕。
-
-从 hint 最多扫描一圈，找到 managed 且未 allocated，先置借出位、减 free，再返回地址。例如借第一项以后地图仍写 usable，但 allocated 已为 1，下一次就跳过它。若先返回而不记状态，这项区别便不存在。
-
-归还反过来先核对对齐、上限、managed 和 allocated，全部成立才清位加 free，重复归还不增加数量。`1u << (index%8)` 选择位，取反后清位保留同字节其他页。
-
-当前单 CPU、不可抢占内核串行调用，没有锁；若以后 IRQ 或并发也调用，需重新保护状态。地址不带代数，不能识别旧持有者，所有者必须先结束其他借用/映射再归还，之后停止使用旧指针。
-
-**新建 `kernel/mm/pages.c`：**
+新建 `kernel/mm/pages.c`，先让 `bit()` 和 `change()` 能访问一页对应的位。以 `0x1000` 所在页为例，`1u << 1` 产生 `0x02`，只有第二位为一。将该字节与掩码按位与，可以读取这一位。按位或可以置位，和掩码的反码按位与就能清位。同一个字节里其他页的状态在两次修改中都能保留。
 
 <!-- write: kernel/mm/pages.c -->
 ```c
@@ -66,9 +68,9 @@ static void change(uint8_t *map, uint64_t index, bool value) { // 只修改当�
 }
 ```
 
-bit/change 已能读写一个页号对应的状态。初始化先把完整 usable 页的 managed 位置一，再排除页零和相交内核页；allocated 仍全零，所以 total 统计完成时，free 与它相等。
+接着追加 `airi_pages_init()`。它接到内核或主机程序提供的 `AiriBootInfo`，先调用第 05 章的 `airi_boot_validate()`。通过意味着本次会用到的地址相加可以表示，地图按地址排列且没有相交。出现重叠时直接返回 `false`，早于清零或写位图。
 
-**继续追加页池初始化：**
+从验证过的地图中只取 `kind == AIRI_MEMORY_USABLE` 且起点低于 1 GiB 的段。先将右端截到 1 GiB，再将起点向上除到第一个完整页，将右端向下除到最后一个完整页之后。由于起点已经小于 1 GiB，用 `base + 4095` 向上取整也能表示。在 `managed` 中为 `first <= page < last` 的页置位。先将本次地图里的整页记下来，下一块仍在 `airi_pages_init()` 内，将要保留的页移出池。
 
 <!-- append: kernel/mm/pages.c -->
 ```c
@@ -88,6 +90,14 @@ bool airi_pages_init(struct airi_page_pool *pool, const AiriBootInfo *info) { //
         for (uint64_t page = first; page < last; ++page) // 只标记完全落入可用区的页。
             change(pool->managed, page, true); // 此时还没有任何页面借出。
     }
+```
+
+### 去掉仍在使用的页，再数出初始空闲量
+
+主机地图的第一段将 `0x2000` 写为可用，但同一份 `info` 也写明内核刚好占用这一页。现在根据内核物理区间再做一次排除。只要页起点比内核的右端小，而且页的右端比内核起点大，两者就有重叠。这样即使内核只用到页内的几个字节，整页也不会借出。第 0 页单独清除作为返回 0 的约定。每检查一页就看它是否仍在 `managed` 中，用它数出 `total`。`allocated` 还全为零，`free` 从 `total` 开始。继续追加到 `airi_pages_init()`，到函数结束。
+
+<!-- append: kernel/mm/pages.c -->
+```c
     uint64_t kernel_end = info->kernel_physical_base + info->kernel_size; // 已验证的内核物理半开区间。
     for (uint64_t page = 0; page < AIRI_PAGE_COUNT; ++page) { // 一次扫描建立准确统计，同时额外保护内核范围。
         uint64_t start = page * AIRI_PAGE_SIZE; // 页号转换回物理起点。
@@ -102,9 +112,11 @@ bool airi_pages_init(struct airi_page_pool *pool, const AiriBootInfo *info) { //
 }
 ```
 
-页池现在保存可管理范围。借用稍后主机夹具演算：0x1000 是页号 1，managed[0] 的位 1 为一，allocated 的同一位为零，hint 也从 1 开始。第一次分配先将 allocated[0] 的位 1 置一、free 减一，再交出 0x1000；即使地图仍写 usable，第二次也会跳过它。guest 的真实起点仍由本次启动图决定。
+### 先在位图登记，再把页地址交给调用者
 
-**继续追加借页操作：**
+在主机的十页地图中，`hint` 初值是 1，第一次扫描就遇到 `0x1000`。`airi_page_alloc()` 读到它属于 `managed` 且尚未 `allocated`，于是把借出位置一，将 `free` 从 10 减到 9，把下一次的起点 `hint` 移到页号 2，最后才返回 `0x1000`。第二次从页号 2 开始，`0x2000` 与内核相交，`managed` 为 0，接着选中 `0x3000`。从 `hint` 开始的扫描到达池尾时用取模回到前面，最多检查一圈。`free` 已为零时直接返回 0。
+
+在 `pages.c` 末尾追加这段分配操作。当前启动路径只有一个 CPU，内核在这些调用之间串行访问位图。后续若允许多个执行者同时分配，需要把检查、置位及改计数放在同一段受保护的操作中。
 
 <!-- append: kernel/mm/pages.c -->
 ```c
@@ -124,9 +136,11 @@ uint64_t airi_page_alloc(struct airi_page_pool *pool) { // 单核、不可抢占
 }
 ```
 
-返回的物理页由调用者持有，分配器已不再把它当空闲。归还必须重新确认它属于本池、对齐而且仍标作 allocated，成功只清借出位；managed 继续为一。重复归还因此停在检查处，free 不会第二次增加。
+### 归还一页以后，较低的地址可以再次借出
 
-**最后追加归还操作：**
+`airi_page_free()` 先确认物理地址是非零、在范围内的页起点。如果误把 `0x3001` 当作第二页归还，页内偏移为 1，这一步就返回 `false`，`0x3000` 仍在借出状态。对齐地址先除以 4096 换成页号，再核对它由本池管理且确实借出。第一次归还 `0x1000` 将借出位清零，`free` 加一，同时把 `hint` 降回较早的页号 1。第二次传同一个地址时该位已经是零，函数会在改计数前返回 `false`。
+
+再次借出后会得到相同的物理地址。地址中没有借用次数，所以函数能拒绝尚且空闲时的重复归还，调用者仍必须保证归还后不会继续拿着旧地址读写或再归还一次。追加 `airi_page_free()`，到这里分配器的三个入口已经齐全。
 
 <!-- append: kernel/mm/pages.c -->
 ```c
@@ -148,13 +162,13 @@ bool airi_page_free(struct airi_page_pool *pool, uint64_t physical) { // 调用�
 
 ## 已拥有物理页，还要通过有效映射访问它
 
-分配器只交出物理编号。假设 p=0x1000，当前 C 仍使用虚拟地址，不能直接把 p 当指针。Limine 已将它映到 direct_map_offset+p，CPU 再按现有页表访问同一页；加法利用已有映射，不创建映射。
+上一节用主机程序里的 `0x1000` 来计算页号。现在写 QEMU 内核里的演示函数 `airi_memory_init()`。启动时，内核主函数 `airi_kernel_main()` 会把这次启动的实际地图交给它，它再用内核静态对象 `pages` 保存页池。这一次真的要往借出的页写入数据。C 指针交给 CPU 访存时是虚拟地址，所以这里要为同一页找一个当前就能访问的虚拟地址。
 
-memory.c 静态持有池，先记 free，再借两个不同页。通过第一项的 HHDM 写标记、读回并核对 free 恰少 2，再检查正常归还、重复/未对齐拒绝和低地址复用。volatile 保留实际读写，不是多线程同步。归还不清内容，下一所有者要自行初始化，交用户前还必须清掉旧数据。
+第 08 章保存的 `info->direct_map_offset` 来自 Limine 建好的高半直接映射 HHDM。这段虚拟地址区间按固定偏移访问对应的物理地址。例如偏移为 `0xffff800000000000` 且物理页起点为 `0x1000` 时，加法得到 `0xffff800000001000`。CPU 沿当前页表访问后，写入仍落到 `0x1000` 这页。加法只算出已有页表中的别名，第 K16 章才会自建并切换页表。
 
-演示结束后日志只保留地址数值，不继续读取已经归还的 mapped。
+过程先把 `pages.free` 保存到 `before`，再借两页，确认两次返回均非零且地址不同。将第一项 `first` 加上映射偏移并转成指针 `mapped`，用它写入 `0x4149524950414745` 并读回。`volatile` 要求编译器保留这次写读，这里要观测实际访存。另查 `free == before - 2`，将刚才拿到的地址和池的借出计数对上。任一步出错都通过 `airi_panic()` 在串口报告，并停止启动。
 
-**新建 `kernel/mm/memory.c`：**
+新建 `kernel/mm/memory.c`，写到读回并核对计数的位置。函数的归还步骤紧接在下一块。
 
 <!-- write: kernel/mm/memory.c -->
 ```c
@@ -177,9 +191,9 @@ void airi_memory_init(const AiriBootInfo *info) { // 在异常设施安装后调
         airi_panic("physical page write/accounting failed"); // 不能只凭非零地址宣称可用。
 ```
 
-两页已独立借出，mapped 只借第一项的 HHDM 别名完成写读，free 已比 before 少二。下面开始归还与复用，不再解引用 mapped；again 取得的页可以与 first 数值相同，却代表新一次借用。最终两项都还回，计数恢复才报告演示完成。
+两页写读检查通过后，先归还 `first`，再用重复的 `first` 和未对齐的 `second + 1` 检查拒绝路径。这个条件用 `||` 串接，第一个归还失败时就会停在第一项。顺利执行时，`free` 从 `before - 2` 变成 `before - 1`，两个无效归还都保持计数。接着再次借页，`hint` 已回到刚归还的位置，所以 `again` 应等于 `first`。这一次借用重新登记了所有权。代码最后归还 `again` 和 `second`，核对计数恢复到 `before`。
 
-**继续追加归还、拒绝与复用，闭合 memory_init：**
+首个物理页归还时，后面的演示只保留这个地址数值，`mapped` 的有效使用随归还结束。池的归还操作只清位，留在页里的数据仍要由下一个使用者初始化，交给用户空间前同样需要清理。继续追加到 `airi_memory_init()`，闭合整个函数。
 
 <!-- append: kernel/mm/memory.c -->
 ```c
@@ -197,11 +211,16 @@ void airi_memory_init(const AiriBootInfo *info) { // 在异常设施安装后调
 
 ## 把小池借尽，才能看见耗尽后的状态
 
-guest 写读验证真实 RAM 与 HHDM；主机用同一 pages.c，却只把物理地址当实验编号，不解引用它们。小夹具总共十页，逐项借尽可以核对唯一性，第十一次得 0，再依次归还验证总量恢复。
+内核开机只借两页。要用同一份分配器观察耗尽以及错误地图，下面的主机 `main()` 准备一张足够小的地图。主机在自己的地址空间持有 `pool` 和 `info`，从 `airi_page_alloc()` 拿到的物理起点只存进 `values[]`，用于比较整数。
 
-夹具还把内核故意放在 usable 内，检查额外排除；不对齐区域检验向内取整，最后改成重叠地图应拒绝初始化。assert/sanitizer 都在主机执行，不进入 guest，也不成为读者习题。
+| `info.regions` 中的半开范围 | 池从这段取得的页 |
+| --- | --- |
+| `[0, 0x9000)` | 共九页，去掉页零和装有内核的 `0x2000` 后剩七页 |
+| `[0x9000, 0x10000)` | 保留，取零页 |
+| `[0x10003, 0x14000)` | 从 `0x11000` 到 `0x13000` 共三页 |
+| `[1 GiB, 1 GiB + 4096)` | 超出首版管理范围，取零页 |
 
-**新建 `tests/unit/pages_test.c`：**
+新建 `tests/unit/pages_test.c`。先用上表的四段信息填成 `info`，调用真正的页池初始化，查看 `total` 和 `free` 是否都是十。`assert()` 遇到错误会指出对应语句并结束主机进程，后面的 Make 还会为这个程序启用内存和未定义行为检查。写到初始页数的检查，接下来会从同一个 `pool` 借页。
 
 <!-- write: tests/unit/pages_test.c -->
 ```c
@@ -217,6 +236,14 @@ int main(void) { // 主机只验证地址与所有权算法，不把物理地址
     info.regions[3] = (struct airi_memory_region){AIRI_PHYSICAL_LIMIT, 4096, AIRI_MEMORY_USABLE, 0}; // 超过固定管理上限的页不纳入位图。
     assert(airi_pages_init(&pool, &info)); // 正常地图应形成非空页池。
     assert(pool.total == 10 && pool.free == 10); // 第一段七页，第三段三页。
+```
+
+### 沿刚建立的十页地图观察耗尽与拒绝
+
+现在有十个空闲页。每借到一页，就将新地址和 `values[]` 中所有尚未归还的地址相比，确认页池没有重复分配。第十一次时 `free` 已为零，返回 0。接着用保留地址和 `values[0] + 1` 检查归还，后者是已经借出的页内地址，只有页起点才是有效输入。两类调用都应当失败，留到合法的归还循环才让 `free` 恢复为十。最后将第二段起点从 `0x9000` 改成 `0x8000`，它会和第一段最后一页相交。重新初始化应在写入位图前拒绝。把这些步骤追加到观察程序，然后写完 `main()`。
+
+<!-- append: tests/unit/pages_test.c -->
+```c
     uint64_t values[10]; // 保留本轮全部借出地址，以核对唯一性和最终回收。
     for (unsigned i = 0; i < 10; ++i) { // 借出直到耗尽，而不是只试一次成功。
         values[i] = airi_page_alloc(&pool); // 调用真实分配器，不用替身。
@@ -239,9 +266,9 @@ int main(void) { // 主机只验证地址与所有权算法，不把物理地址
 }
 ```
 
-将 pages 与 memory 加入默认内核，将 pages_test 与同一算法加入 host-test。前者随后实际写 RAM，后者只核对范围与所有权，两种观察各保留自己的证据。
+## 让同一页池进入两次不同的运行
 
-**局部更新 `Makefile` 的源码清单与 host-test：**
+先把 `pages.c` 与 `memory.c` 加入 `Makefile` 的 `SOURCES`。`SOURCES` 决定内核目标会编译哪些 C 文件，最终 ELF 需要这两份新定义才能从主函数调用页池。找到以下旧窗口，按所示内容替换。
 
 在文件中依次找到以下旧窗口，分别用对应新文本完整替换；窗口以外保留。
 
@@ -263,7 +290,7 @@ SOURCES := kernel/main.c kernel/boot/limine.c kernel/boot/info.c \
 ifneq ($(filter desktop-%,$(PROFILE)),)
 ```
 
-继续替换下一处：
+`host-test` 会先运行第 K12 章已有的 `base_test`。接下来的替换在它后面编译并运行 `pages_test`。这里 `$(HOST_CC)` 使用运行 Make 的主机编译器。同一份 `pages.c` 与地图校验、基础库和观察入口链接，输出到 `build/tests/pages_test`，由下一行执行。新的编译命令仍属于 `host-test`，每个命令行起始保留 Make 规则使用的制表符。
 
 <!-- replace: Makefile -->
 <!-- before -->
@@ -287,11 +314,7 @@ clean:
 clean:
 ```
 
-启动信息验证、异常设施就绪以后才调用内存初始化，失败可报告具体原因；成功演示结束才进入命令循环。页面元数据属于长期内核状态，不放在即将返回的入口局部数组中。
-
-**在 `kernel/main.c` 加入 pages 声明，并在会话初始化前调用 memory_init：**
-
-在文件中依次找到以下旧窗口，分别用对应新文本完整替换；窗口以外保留。
+在 `kernel/main.c` 先增加 `<airi/pages.h>`，让编译器看到 `airi_memory_init()` 的声明。
 
 <!-- replace: kernel/main.c -->
 <!-- before -->
@@ -306,7 +329,7 @@ clean:
 #include <airi/arch.h>     // 通过架构边界使用忙等提示。
 ```
 
-继续替换下一处：
+启动信息验证和异常设施已在 `airi_kernel_main()` 的前半段完成。`[LESSON]` 之后加入调用，将这次启动持有的 `info` 原样交给 `airi_memory_init()`。页池初始化或演示失败时可以走已经可用的串口和异常处理。演示返回以后，代码才初始化文字会话，进入命令循环。
 
 <!-- replace: kernel/main.c -->
 <!-- before -->
@@ -325,10 +348,13 @@ clean:
     bool graphics = airi_console_draw(&console);  // 实际完成首帧后取得布尔结果，不能仅凭描述存在认定成功。
 ```
 
-从统一入口运行主机边界与当前 guest 回归，按本次实际日志核对地址和计数。
+## 核对小池耗尽与真实 RAM 写读
+
+从学习目录根运行下面的命令。构建先完成当前内核和启动镜像，随后 Python 先运行 `host-test`，再用 `check('normal')` 开启 QEMU。`check()` 会启动现有的镜像，所以这里用单独的 `sh -eu`，在重新构建失败时停在构建处。主机观察失败时，`subprocess.run(..., check=True)` 会抛出错误，停止后面的 QEMU 启动。
 
 <!-- run -->
 ```sh
+sh -eu <<'SH'  # 只有构建成功才运行本次观察。
 ./airios build  # 交叉编译并形成同一配置的镜像。
 PYTHONPATH=scripts python3 - <<'PYPAGES'  # 原样交给Python，不由Shell展开。
 import subprocess  # 外部命令按参数列表执行。
@@ -337,12 +363,21 @@ from boot import check  # 继续等待本轮guest标记并回收QEMU。
 subprocess.run(make_command(target='host-test'), check=True)  # 主机穷尽小地图和非法释放。
 check('normal')  # guest实际写入、读回、归还并复用RAM。
 PYPAGES
+SH
 ```
 
-READY 前应新增 PAGES_READY 与 PAGES_DEMO_OK。前者在首次借出前 managed/free 相等；后者 first≠second、reused=first，最终 free 恢复。地址由本次启动图决定，不固定为某个常量。主机应打印 inward rounding、ownership、exhaustion、reuse、invalid maps 的 PASS。
+主机程序的结果在终端中，页池一项会打印 `PASS pages: inward rounding, ownership, exhaustion, reuse, invalid maps`。若它在 `assert()` 处停止，先看报告的行属于 `airi_pages_init()`、借出，还是归还。例如第十一次仍返回非零时，先查看前十次是否逐次将 `free` 减到 0。
 
-耗尽、`values[0]+1`、重复归还和重叠地图都已在观察中完整实现，不让主机访问无效物理范围。guest 写读或计数不符则 PANIC，不发布 READY。
+QEMU 的详细输出在 `artifacts/boot-normal/serial.log`。在 `[AIRI_P1_READY]` 之前，应先有 `[PAGES_READY]` 和 `[PAGES_DEMO_OK]`。下面是同一份代码的一次实际启动。
 
-调试 airi_page_alloc 时先看 free 减少，再到 memory.c 写后用 x/gx 读 direct_map_offset+first；GDB 默认读取虚拟地址，不能当物理总线探针。Linux malloc/mmap 通常交出虚拟范围，RSS 表示驻留页，而这里直接借物理页，还没有按需缺页。
+```text
+[PAGES_READY] page_bytes=4096 capacity_bytes=1073741824 managed=53104 free=53104
+[PAGES_DEMO_OK] first=0x1000 second=0x2000 reused=0x1000 free=53104
+[AIRI_P1_READY] graphics=0 usable_bytes=217518080
+```
 
-下一章将把借出的页用作页表、装入 CR3，接管翻译；当前访问仍依赖 Limine 建立的 HHDM 与内核映射。
+第一行记录借出前的页数，`managed` 与 `free` 都是 53,104。真实启动的地图可用范围里包含 `0x2000`，所以它成了第二页。主机程序的人工地图特意把内核放在这个地址，在主机观察中第二页因此是 `0x3000`。下次更换启动材料或构建内核后，地址和总页数都可能变化。核对本轮的两个借用地址不同，`reused` 等于 `first`，以及末尾 `free` 回到第一行的值即可。启动脚本的 `PASS boot/normal` 表示已到既有启动标记，页池的状态要在这两行中核对。若写读或计数不符，先找串口中具体的 `physical page` 错误，再检查对应的地址转换或位图状态。
+
+要在 GDB 检查刚才的写入，可在 `memory.c` 完成 `*mapped = ...` 后暂停，用 `x/gx` 读 `mapped` 对应的虚拟地址。直接在 GDB 输入 `first` 的数值作为读地址会使用那个数值所代表的虚拟位置。之后对照 Linux 的 `malloc()`、`mmap()` 时也保留这一区分，Linux 的调用返回虚拟地址，RSS 统计已经驻留的页。
+
+到这里可以从真实内存里取得并访问页帧了。第 K16 章会把其中一些页用作自己的页表。等包含当前代码和栈的新映射建立以后，内核才会将页表根装进 CPU 的 `CR3` 寄存器，接管地址翻译。

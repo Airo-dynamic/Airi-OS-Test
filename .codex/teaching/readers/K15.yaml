@@ -33,3 +33,8 @@ prose_revision:
   date: 2026-10-26
   at: ../../../dev-log/core/15-physical-pages.md#page-allocate
   establishes: 保留两位图与向内取整成熟推理，沿主机夹具0x1000绑定页号及位图位；初始化、借出、归还与真实HHDM演示就近接续，继承文件只替换新增连接。
+
+pilot_revision:
+  date: 2026-12-08
+  at: ../../../dev-log/core/15-physical-pages.md#page-direct-map
+  establishes: 主机地图的 0x2000 被排除，实际开机可以借出；两者用同一分配器，只有开机演示使用实际虚拟别名写读。

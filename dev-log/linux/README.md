@@ -1,8 +1,8 @@
 # Linux对照：把内核机制接回实际开发
 
-自制内核让我们亲手控制页表、等待现场和固定队列，Linux 对照则说明真实开发时同名接口还包含哪些约定。例如 AiriOS 的 wait 直接写普通退出码，Linux waitpid 返回的 status 需要解码；AiriOS CQ 解锁注册副本，liburing 本例由应用保持数组寿命。先沿每章同一输入比较这些关系，不能只把 API 名称对号入座。
+自制内核里，一次用户程序退出后会由内核交回退出码。在 Linux 上做同样的操作时，`waitpid()` 返回的 `status` 还会编码退出方式，程序要先解码才能读到退出码。也可以从一次 TCP 接收观察区别，`epoll_wait()` 给出可以尝试读的连接，调用 `recv()` 才能得到字节。每章从这样一个能运行的操作开始，写出程序并查看 Linux 实际交回的数据。
 
-Linux 实验与自制内核共同构成主线。以下各章提供完整源码、执行脚本、观察命令和错误出口，没有图形前置。每个阶段在个人x86-64 Linux主机airi@ssh.airi-dynamic.top的AiriOS-labs下使用独立目录。
+Linux 实验与自制内核共同构成主线。学习目录可直接位于 x86-64 Linux 上，也可位于 macOS，再由统一入口将每阶段需要的文件交给个人 Linux 主机。通过统一入口运行时，个人主机在 `AiriOS-labs/` 下为每个阶段使用独立目录。
 
 | 章节 | 观察的问题 | 命令phase |
 | --- | --- | --- |
@@ -15,14 +15,12 @@ Linux 实验与自制内核共同构成主线。以下各章提供完整源码�
 | [L07 · io_uring完成](07-uring.md) | 部分提交、cookie、短读、错误CQ与缓冲寿命 | p5-uring |
 | [L08 · 同负载对照](08-comparison.md) | 同一TCP回显的同步、epoll与io_uring等待位置 | p6 |
 
-以 epoll 为例，`./airios linux-lab --phase p5-epoll` 选择该阶段的源码和 run.sh，上传到个人主机的独立目录，在 Linux 编译运行，再取回该阶段的日志。命令发出不等于实验成功，必须继续看程序和观察器结果。GDB与内核停点操作在L01–L03，`./airios kernel-debug`使用同一主机观察本机QEMU。各章给出具体依赖包名；缺库、权限拒绝和超时都不发布成功。
+以 L06 为例，在 x86-64 Linux 上可以进入 `labs/linux/p5-epoll` 执行 `sh run.sh`，直接取得两次 `abc` 的等待结果和压力连接的调用日志。若从本地用 `./airios linux-lab --phase p5-epoll` 调度到个人主机，脚本会先上传本阶段的源码和 `run.sh`，执行后将日志取回 `artifacts/linux-p5-epoll/`。先看程序退出状态和本次 `result.json`，再读 `strace` 的系统调用。如果需要 GDB 对照普通程序与底层入口，L01–L03 提供具体停点。
 
 ## 怎样辨认本次是否实际运行
 
-2026-10-15 至 16 的既有个人 SSH 连接均返回 255，错误为Connection closed by UNKNOWN port 65535。只读检查确认连接经cloudflared access ssh代理，未修改认证、网络或系统策略。这些记录中的 Linux 分支编译、程序、GDB/strace 及文件系统能力尚未验证。Mac 的拒绝分支编译和返回 77 只确认环境检查，guest 结果也属于另一套内核。
+2026 年 12 月 8 日在本机 x86-64 Linux 跑通了 L06 的 `run.sh`，包括 TCP 数据、epoll 事件、实际 `EAGAIN` 与半关闭后的 EOF。2026 年 10 月的 SSH 失败仍属于当时的远端路线，其他实验的运行结果按各章记录查看。
 
-重新运行时，先看本次命令状态，再对照阶段 remote.json、connection.log 与对应程序记录。执行器在连接前撤销旧成功，连接失败保存实际原因；目录里尚未被本轮覆盖的旧文件不能补成新运行结果。
-
-没有真实 Linux 结果时仍可沿源码理解操作与预期，但应把结果保留为待验证；Mac 的拒绝分支只说明环境检查能够退出。
+通过统一入口启动时，连接失败会在 `remote.json` 留下本轮状态，并把原因写入 `connection.log`。直接在 Linux 运行则看实验自己的 `artifacts/result.json`。若退出 77，先依照这一章的提示查当前机器和工具，修好后再重跑这一阶段。
 
 [验证记录](../../docs/verification.md)、[系统实践地图](../../docs/system-practice.md)与[知识地图](../../docs/knowledge-map.md)分别说明实际证据、项目问题和未覆盖范围。

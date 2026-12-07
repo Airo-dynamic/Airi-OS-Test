@@ -6,7 +6,7 @@ P7 从 [K34 孤儿托管](34-orphan-reaper.md) 开始：同一用户 shell 内�
 
 [部署路线](../../docs/deployment-roadmap.md)将后续工作分成 P7–P14：长驻、POSIX 源码兼容与 C++、自有网络、Server-Lib、文件与真实设备、原生 Cloudflare、隔离按键与部署，再进入 SMP 和异步强化。WebUI 与桌面只消费系统服务，不成为这些机制的前置。
 
-[L01–L08](../linux/README.md) 仍需在个人 Linux 实际运行。新机器本轮 SSH 握手失败，保留未验证状态；完整程序和 Mac 拒绝分支都不能代替 Linux 运行证据。内核开发与环境恢复继续独立推进，真实记录见[验证记录](../../docs/verification.md)。
+[L01–L08](../linux/README.md) 提供 Linux 对照。L06 已在本机 x86-64 Linux 运行，能看到两种就绪通知及半关闭后的最后一次接收。各阶段的本机和远端结果见 [验证记录](../../docs/verification.md)。
 
 K33 结束时，输入 demo 已经能由用户 shell 生成孩子，经过用户页、RAM 文件、注册副本、设备队列与 CQ，最后把退出状态交回父 shell。这里完成的是固定平台上的一条可跟随路径，还不是通用操作系统。保留当前带敲目录接着扩展，不需要切换成成品工程；每个停点都可以独立重建，图形支线继续自由暂停。
 

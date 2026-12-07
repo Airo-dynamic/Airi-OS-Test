@@ -29,3 +29,8 @@ explanatory_revision:
   date: 2026-10-26
   scope: 已有解析器作为跟踪摘抄，本轮只新增九项独立测试；精确匹配与整章失败保持继续保留。
   evidence: 对照冻结正文逐篇复读，并在内存核对源码、原锚点与运行命令；不推定读者已掌握。
+
+pilot_revision:
+  date: 2026-12-08
+  at: ../../../dev-log/tools/04-exact-edits.md#exact-edit-parser
+  establishes: 用已有观察的 one 换行、new 空行贯穿围栏位置、yield 四元组、pending 及状态提交，三行 a 验证相邻匹配重叠时的拒绝。

@@ -846,7 +846,7 @@
         "tests/unit/pages_test.c": "5427b0b113739c26d80ef4d97bf61a97aef1ecf33d402ad0193cd06b29185e1e"
       },
       "commands": [
-        "./airios build  # 交叉编译并形成同一配置的镜像。\nPYTHONPATH=scripts python3 - <<'PYPAGES'  # 原样交给Python，不由Shell展开。\nimport subprocess  # 外部命令按参数列表执行。\nfrom tools import make_command  # 继续使用同一工具选择规则。\nfrom boot import check  # 继续等待本轮guest标记并回收QEMU。\nsubprocess.run(make_command(target='host-test'), check=True)  # 主机穷尽小地图和非法释放。\ncheck('normal')  # guest实际写入、读回、归还并复用RAM。\nPYPAGES"
+        "sh -eu <<'SH'  # 只有构建成功才运行本次观察。\n./airios build  # 交叉编译并形成同一配置的镜像。\nPYTHONPATH=scripts python3 - <<'PYPAGES'  # 原样交给Python，不由Shell展开。\nimport subprocess  # 外部命令按参数列表执行。\nfrom tools import make_command  # 继续使用同一工具选择规则。\nfrom boot import check  # 继续等待本轮guest标记并回收QEMU。\nsubprocess.run(make_command(target='host-test'), check=True)  # 主机穷尽小地图和非法释放。\ncheck('normal')  # guest实际写入、读回、归还并复用RAM。\nPYPAGES\nSH"
       ]
     },
     {
@@ -2944,7 +2944,7 @@
     {
       "id": "L06",
       "track": "linux",
-      "title": "L06 · epoll LT/ET、TCP背压与半关闭",
+      "title": "L06 · 用 epoll 等连接就绪，再用 recv 和 send 推进读写",
       "document": "dev-log/linux/06-epoll.md",
       "requires": [
         "L05"

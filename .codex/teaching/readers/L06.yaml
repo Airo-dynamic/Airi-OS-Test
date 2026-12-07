@@ -14,9 +14,10 @@ first_use:
   at: ../../../dev-log/linux/06-epoll.md#epoll-pressure
   establishes: send仅推进实际前缀、EAGAIN交回循环、只在待发时订阅可写、RDHUP仍需读到零
 not_assumed:
-- AiriOS已有TCP或Linux实验本轮已运行
+- AiriOS 已有 TCP，或者学习目录默认位于 Linux
 limits:
-- SSH255，Linux分支未编译与运行；单连接示例不承诺生产公平性
+- 2026-12-08 在本机 x86-64 Linux 跑通 run.sh 和 strace，远端路径沿用独立的连接记录
+- 单连接循环按固定次序尝试读写，只用 epoll 等下一次可推进的机会
 
 full_prose_review:
   date: 2026-10-24
@@ -27,3 +28,8 @@ explanatory_revision:
   date: 2026-10-26
   scope: 连接/注册助手之后分别建立abc的LT/ET和真实压力连接；补足逻辑失败诊断限制，旧执行器改定位窗口。
   evidence: 完整正文、旁注和编辑动作复读；纯内存源码/命令/旧锚点与冻结版本一致，未新增Linux实测。
+
+pilot_revision:
+  date: 2026-12-08
+  at: ../../../dev-log/linux/06-epoll.md#epoll-observe
+  establishes: 区分应用数组、Linux 内核缓冲和返回事件，沿同一批 abc 对照第二次等待及实际 recv，再跟背压和半关闭的运行结果。

@@ -2,7 +2,7 @@
 
 这张地图用于带着一个具体疑问回查课程。例如“同一个指针为什么在父子中读到不同值”进入任务与进程，“设备已经完成为什么还不能 free buffer”进入提交与完成。先用下表找到机制所在的阶段，再沿后面的检查点说明追到同一对象的后续变化。Linux 的实际验证状态单独列出；它不随 guest 实现完成而自动改变。
 
-“亲手实现”在这里表示教程给出完整自有参考代码，作者在QEMU或宿主模型验证过；不表示读者已经敲完或掌握。“Linux实验待实测”表示代码和操作已提供，但既有连接记录 SSH255，Linux分支尚未编译与运行。官方资料用于理解规范，不自动成为实测证据。
+“亲手实现”指教程提供完整的自有实现，可按相应停点从前一阶段写出。Linux 实验是否已运行，按当时的系统、调用日志与程序输出记录。下表中 L06 的状态来自本机 Linux 实测，待实测项目仍可通过对应章节查看具体操作。
 
 | 路径 | 教程中的实现 | Linux对照状态 | 阶段边界与后续变化 |
 | --- | --- | --- | --- |
@@ -11,7 +11,7 @@
 | 任务与进程 | [K18–K23](../dev-log/core/18-timer.md)：PIT/PIC、独立栈、ring3、int80、ELF、fork/exec/wait | [L03](../dev-log/linux/03-process.md)COW、PID、FD继承，待实测 | K23 为单执行者静态 ELF、复制 fork；K41 加 x87/SSE2，K52 起共享执行，K63–K64 放宽创建/join；仍无信号 |
 | 文件与流 | [K24](../dev-log/core/24-files.md)、[K28–K29](../dev-log/core/28-pipes.md)：FD/OFD、共享偏移、RAM文件、管道与等待 | [L04](../dev-log/linux/04-storage.md)向量短I/O、EINTR、缓存与直接I/O，待实测 | 平坦8文件、24打开对象、4条64字节管道；非完整POSIX |
 | 设备与恢复 | [K25–K27](../dev-log/core/25-block-device.md)：VirtIO DMA、FLUSH、有界超时、CRC提交日志与恢复 | [L04](../dev-log/linux/04-storage.md)预分配、文件/目录同步、替换，待实测 | legacy PCI、单在途；K40增加IRQ提示、used收集与PIT后备；模型故障和QEMU进程重启不等于物理掉电 |
-| 等待与通知 | [K29](../dev-log/core/29-wait-queues.md)：保存请求、阻塞、唤醒、有限条件等待 | [L05](../dev-log/linux/05-threads.md)条件变量/futex/原子、[L06](../dev-log/linux/06-epoll.md)LT/ET/TCP背压，待实测 | K53 起私有 futex，K54–K56 接互斥、共享 malloc 与 TCB；K62–K68 提供有界 pthread 源码子集，尚无完整条件变量/socket；单 CPU 内核不可抢占 |
+| 等待与通知 | [K29](../dev-log/core/29-wait-queues.md)：保存请求、阻塞、唤醒、有限条件等待 | [L05](../dev-log/linux/05-threads.md)条件变量/futex 待实测。[L06](../dev-log/linux/06-epoll.md) LT/ET、TCP 背压与半关闭已在本机 Linux 实测 | K53 起私有 futex，K54–K56 接互斥、共享 malloc 与 TCB；K62–K68 提供有界 pthread 源码子集，尚无完整条件变量/socket；单 CPU 内核不可抢占 |
 | 提交与完成 | [K30–K32](../dev-log/core/30-block-begin-poll.md)：begin/poll、SQ/CQ、cookie、handle、epoch、退出晚完成 | [L07](../dev-log/linux/07-uring.md)liburing、部分提交、短读、错误CQ，待实测 | 注册buffer是内核副本，非Linux ABI或零拷贝固定页 |
 | 完整工作流 | [K33](../dev-log/core/33-shell-pipeline.md)：真实用户shell、页/FD/块请求、等待切换、继续和回收 | [L08](../dev-log/linux/08-comparison.md)相同TCP回显的三种等待路径，待实测 | UART独占，无参数/重定向/作业控制；不发布吞吐排名 |
 
