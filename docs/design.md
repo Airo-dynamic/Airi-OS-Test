@@ -157,17 +157,18 @@ flowchart LR
 
 ## 运行、验收与后续扩展
 
+从包含主线和图形支线的参考工程根目录运行。独立学习目录需先完成 G24 的 guest 接入和 G26 的主机检查。打开 Cocoa 窗口的命令应在 macOS 图形会话中执行。
+
 ```sh
-cd /Users/bilibili/Desktop/AiriOS
 ./airios ui-preview
 ./airios ui-preview --app tasks
 ./airios ui-preview --app files --state error
 ./airios ui-test
 ./airios run
-./airios test
+./airios test --graphics
 ```
 
-`ui-preview` 构建并打开 `build/ui/AiriOS Frontend.app`。`ui-test` 校验字体、执行 ASan/UBSan 模型检查，并生成 84 张双主题应用/尺寸/状态截图（生成结果位于 artifacts/frontend）。`test` 同时验证独立 kernel ELF、正常/故障启动和实际键盘/UART。验收见 [前端验收](verification.md)。
+`ui-preview` 构建并打开 `build/ui/AiriOS Frontend.app`。`ui-test` 校验字体并执行共享 C 的 ASan/UBSan 检查，在 macOS 还会生成 84 张主题、应用和布局图片，保存到 `artifacts/frontend`。`test --graphics` 另启动 QEMU，在 guest 中通过真实键盘输入改变视图并截取设备图像。默认 `run` 保留串口入口。 [图形测试记录](../.codex/teaching/validation/gui.md)
 
 本次前端基线完成后，依次把 P2/P3/P4 的内存、用户进程、标准流和 VFS 接入现有应用，再接入真实统计和持久项目。软件运行路径、应用窗口协议和系统内开发工具仍按 [工作站路线](design.md) 实现。新增能力优先融入已有工作流，前端截图不能作为后端实现证据。
 

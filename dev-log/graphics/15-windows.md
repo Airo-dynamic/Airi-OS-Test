@@ -6,7 +6,7 @@
 
 桌面用 windows[app] 保存每个应用的窗口，用 order 保存从底到顶的应用编号，用 active 指出当前活动应用。默认初始化先打开 Terminal；选择 System 的那次观察还会打开并最大化 System，所以桌面同时保留两个打开身份，画面显示最上方的最大化 System。标题栏按钮目前只画外观。
 
-**完整写入 `frontend/include/ui.h`：**
+新建 `frontend/include/ui.h`。先写应用编号、文件元信息和服务回调表。把 Terminal 和 System 都放进桌面时，窗口定位用应用编号，读取数据则用回调表中的 `boot` 或 `files`。复制回调表会复制指针值，示例启动对象和文件内容仍由服务持有。
 
 <a id="code-frontend-include-ui-h-1"></a>
 
@@ -49,6 +49,12 @@ struct ui_backend {  // 桌面复制这份服务回调表，服务数据继续�
     bool (*read)(void *, int, char *, size_t);  // 按文件id读取字节到给定容量数组，false表示失败。
     bool (*action)(void *, const char *, enum ui_action, int, const char *, const char *, char *, size_t);  // 接收目录、动作、id、名称、正文及错误缓冲，返回成功与否。
 };
+```
+
+继续追加每个窗口的布局与桌面的公共状态。一次 `ui_open(..., UI_SYSTEM)` 会用 `UI_SYSTEM` 定位窗口状态，再把这个编号放到绘制次序的末尾。这里的 `order` 保存编号，实际矩形留在 `windows`，移动次序时无需复制窗口。
+
+<!-- append: frontend/include/ui.h -->
+```c
 struct ui_window {  // 一个应用的窗口布局与显示状态。
     struct ui_rect rect;     // 当前整屏窗口矩形，绘图和命中共用
     struct ui_rect restore;  // 最大化之前的普通布局，恢复时读回
@@ -202,7 +208,7 @@ void u_brand(int x, int y) {  // 两条斜边和悬浮横梁组成原创A形标�
 
 Terminal 的日志与 System 的内存表需要同一个启动来源。参考服务在静态 `boot` 中建立四条示例内存区域，再把 `&boot` 放进回调表；它和文件槽都活到进程结束。主机画布另由观察程序拥有，示例 `boot` 的帧缓冲字段仍为零，所以 System 会说明当前是窗口会话。
 
-reference.c 此次增加长期有效的 boot 对象和初始化字段。下面仍按本检查点完整内容写入；已有文件查询、读取和创建合同保持 G14 的含义。先写到 action 末尾，再追加初始化。
+按本检查点重新写入 `frontend/backends/reference.c`，先恢复服务记录和目录查询，再写读取与创建，最后初始化启动对象。记录仍沿用 G14 的约定。例如查询 telemetry 时，`files()` 根据父路径之后是否还有斜杠决定结果里有没有某条记录。稍后 System 要显示的四段内存来自这个文件新增的静态 `boot`。
 
 <a id="code-frontend-backends-reference-c-1"></a>
 
@@ -251,6 +257,12 @@ static unsigned files(void *unused, const char *path, struct ui_file *out, unsig
     }
     return n;  // 返回本次已经复制到调用者数组的有效记录条数
 }
+```
+
+继续追加正文读取与名称检查。目录查询能返回 `output` 目录的身份，但用这个身份读正文应当失败。先判断槽是否存在、有无正文，再检查输出容量，成功时才写调用者的数组。创建失败时则用同一文件里的 `error()` 把原因交给桌面。
+
+<!-- append: frontend/backends/reference.c -->
+```c
 static bool read(void *unused, int id, char *out, size_t cap) {  // 按服务id复制完整文档到调用者数组
     (void)unused;  // 此参考服务使用静态表，回调合同的上下文参数本实现不读取
     if (id < 1 || id > UI_FILES || !entries[id - 1].used || entries[id - 1].entry.directory)  // 先用短路或保护id-1下标，再要求槽已占用且不是目录，失败不写输出
@@ -274,6 +286,12 @@ static bool valid_name(const char *name) {  // 检查文件名非空、长度与
             return false;  // 名称含非法形状或字节，阻止后续服务修改
     return true;  // 所有名称约束均通过，可继续生成目标路径
 }
+```
+
+追加创建动作 `action()`。先用上面的名称规则拼出完整路径，确认路径能装下、服务中还没有同名项，再找空槽。这样即使最后一个槽已满，窗口下一次查询仍会取得原来的记录。到这里先恢复 G14 的文件行为，随后的初始化再把启动描述接进来。
+
+<!-- append: frontend/backends/reference.c -->
+```c
 static bool action(void *unused, const char *directory, enum ui_action act, int id,  // 校验请求后改变服务记录，错误留在输出缓冲
                    const char *name, const char *data, char *out, size_t cap) {  // name和data借用请求文字，out与cap由调用者提供来接收本次错误原因
     (void)unused;  // 此参考服务使用静态表，回调合同的上下文参数本实现不读取

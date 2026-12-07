@@ -1,8 +1,8 @@
 # G19 · 从 CSV 字节得到可绘制的曲线
 
-Files能按服务id读取series.csv的文字，Viewer需要整数时间与测量值。现在沿参考文件中的seconds,load标题、0,12和1,18两行，把十进制字符转换成(0,12)与(1,18)，整份校验后发布成对数组，再按实际时间差画曲线。错误CSV保留旧数组。
+G18 的文件快照仍能找到 `series.csv`。本章选中这个文件，先让参考服务按文件编号复制正文。第一行 `seconds,load` 给出两列的含义，接下来的 `0,12` 和 `1,18` 是两次测量。解析器将每行的十进制文本转换成两个整数，整份通过才交给 Viewer 绘图。观察程序随后送一份含重复时间的内容，原来的六点曲线应当还能显示。
 
-曲线要同时保存时间与测量值，series_times[i]、series_values[i] 共同表示第 i 点，series_count 限定有效前缀，series_name 记录成功来源。在 ui.h 依次替换以下旧窗口，加入四项曲线状态并更新文档打开接口的说明；已有文件、文档与窗口状态继续保留。
+先在 `frontend/include/ui.h` 为桌面加入已解析曲线的存储。相同下标的 `series_times[i]` 和 `series_values[i]` 组成同一个点，绘图只消费 `series_count` 给出的范围，标题从 `series_name` 取得成功来源。正文读取和窗口次序仍从上一章取得。
 
 <a id="code-frontend-include-ui-h-1"></a>
 

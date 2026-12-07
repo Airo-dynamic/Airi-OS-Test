@@ -80,6 +80,12 @@ enum ui_key {  // 功能键编号与ASCII字节分开，避免把命令误插入
     UI_RUN_KEY,  // 请求执行当前文档。
     UI_NEXT_WINDOW  // 活动窗口切到绘制顺序中的下一项。
 };
+```
+
+继续追加文件、回调与窗口类型。一次保存请求通过 `ui_backend.action` 带上原文档的编号、当前文字和错误输出数组。回调先同步完成，桌面才能决定是否更新保存点。文件列表继续使用 `ui_file` 保存元信息，窗口结构也继续记录自己的矩形。
+
+<!-- append: frontend/include/ui.h -->
+```c
 struct ui_file {  // 服务复制出来的一条文件快照，不保存文件内容。
     int id;  // 稳定服务身份，排序和筛选不改变它。
     bool directory;  // 区分目录和普通文件，决定打开后的动作。
@@ -105,6 +111,12 @@ struct ui_window {  // 一个应用的窗口布局与显示状态。
     unsigned tab;     // 当前应用页签下标
     unsigned scroll;  // 此窗口已卷走的行数
 };
+```
+
+接着声明桌面拥有的编辑状态。跟做时可以先记住四个数组的来源。打开文件时得到 `editor` 和 `saved`，第一次改字之前留下 `undo`，主动复制选区才更新 `clipboard`。按下 Save 之后，哪份数组改变取决于服务的返回值。
+
+<!-- append: frontend/include/ui.h -->
+```c
 struct ui_desktop {  // 全部事件修改这一份状态，重画按同一状态取得内容。
     struct ui_backend backend;     // 桌面按值保存回调表；context与boot仍借用服务提供方对象。
     struct airi_console *console;  // 借用稳定命令对象，终端视图与键输入共用。
@@ -132,6 +144,12 @@ struct ui_desktop {  // 全部事件修改这一份状态，重画按同一状�
     unsigned anchor;     // 选区起点间隙，拖动时固定。
     unsigned editor_scroll;  // 正文顶部已卷走的行数。
     unsigned editor_column_scroll;  // 正文左侧已卷走的字符列数。
+```
+
+继续写同一个结构中的文件身份、交互指向和反馈字段，再写公开入口。比如关闭未保存的 Editor 时，`dialog` 记录要显示的确认类型，`pending_close` 让保存成功后的代码继续完成关闭。下一帧的绘制会读这份状态，所以事件函数返回以后仍能看到确认框。
+
+<!-- append: frontend/include/ui.h -->
+```c
     unsigned selection_file;  // 文件快照数组下标，不是文件id或排序后行。
     int editor_id;  // 当前文档服务id，未保存的新文档另按创建路径处理。
     int dialog;     // 当前对话框枚举值，零为无。
@@ -518,6 +536,12 @@ void ui_app_unavailable(struct ui_desktop *s, struct ui_rect r, const char *serv
         u_button((struct ui_rect){r.x + 72, r.y + 179, 92, 32}, "Retry", true, false);  // 画文字"Retry"按钮；其矩形供后续事件命中共用，当前仅输出像素
 }
 
+```
+
+继续写工具栏、状态栏和图标。服务没有回传快照时，上面的 `ui_app_unavailable()` 用桌面中的状态选择说明。遇到保存失败时，共享窗口绘制路径继续保留 Editor 正文，错误框留给下一节在整帧上单独绘制。不同应用仍可以复用以下绘制入口。
+
+<!-- append: frontend/apps/common.c -->
+```c
 void ui_app_toolbar(struct ui_rect r, const char *label) {  // 在应用内容顶部绘制44像素工具栏
     u_rect(r.x, r.y, r.w, UI_TOOLBAR_H, U_PANEL);  // 用工具栏底色写矩形，起点(r.x,r.y)，尺寸r.w×44像素
     u_rect(r.x, r.y + UI_TOOLBAR_H - 1, r.w, 1, U_EDGE);  // 用分隔线色写矩形，起点(r.x,r.y + UI_TOOLBAR_H - 1)，尺寸r.w×1像素

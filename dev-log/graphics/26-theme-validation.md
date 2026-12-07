@@ -1,6 +1,6 @@
 # G26 · 保留同一份文档，再比较 Day 与 Night
 
-Editor中尚未保存的输入、选择和窗口位置已经可以通过真实鼠标改变。现在点击Settings里的Day再切回Night：颜色可以改变，文档字节、保存点、选区两端和Editor矩形必须保留。视觉比较还要固定场景，否则一张图打开Terminal、另一张图只显示Editor，差异就无法归到主题。
+G24 的 guest 已经能在自己的帧缓冲画出 Terminal。回到 G23 的主机工作区，先改一处 `main.lua` 而不保存，再用 Settings 切到 Day、切回 Night。Editor 应当保留这次修改、选区和窗口位置。本章把这几个结果写进 C 的动作检查，再用 Cocoa 在固定场景各画两次，比较主题实际使用的颜色和两张画面。最后再让 QEMU 中的内核通过自己的输入路径切换主题。
 
 <a id="paired-scenes"></a>
 
@@ -312,6 +312,12 @@ static void workflow(void) {  // 沿同一文档修改、保存、撤销、剪�
     assert(!strcmp(desk.editor, "print(42)\n"));  // 操作后工作文本必须仍为这份完整字节串。
     ui_key(&desk, UI_ESCAPE, false);     // 关闭当前消息框或取消字段，回到原编辑对象。
     ui_service_state(&desk, UI_NORMAL);  // 恢复普通服务状态，下一动作重新访问参考服务。
+```
+
+工作区现已恢复在线，继续追加同一个 `workflow()`。这次在原目录创建 `test.lua`，从查询结果找到服务编号，再用它改名与删除。之后仍沿同一份桌面快照读 CSV、停止任务与切换窗口。检查失败后，先看哪次服务操作没有发布结果，再看绘图。
+
+<!-- append: tests/unit/ui_test.c -->
+```c
     ui_command(&desk, UI_CREATE_FILE, 0, "test.lua", "");  // 在显式当前目录创建空文件，id=0表示尚未分配身份。
     assert(desk.file_count == 7);  // 六条初始目录记录加一次创建应变成七条。
     int id = 0;  // 零表示尚未找到新建文件服务身份。
@@ -974,6 +980,28 @@ check_frontend()  # 其他平台只运行可移植检查，不能记成Cocoa图�
 PY
 ```
 
-macOS成功输出包含PASS contrast: 58 text/control combinations和PASS frontend renders: 84 application/layout/state snapshots。打开artifacts/frontend/night-workspace.png与day-workspace.png比较同一Editor、Terminal和资源栏，再比较两个save-error场景的错误文字。contrast.json和render-tests.json保存本次实际结果；窗口图不能证明guest已实现文件服务。
+先看共享 C 检查是否完成，再看 Cocoa 结果。macOS 成功输出包含 `PASS contrast: 58 text/control combinations` 和 `PASS frontend renders: 84 application/layout/state snapshots`。在 `artifacts/frontend` 打开 `night-workspace.png` 与 `day-workspace.png`，比较同一 Editor、Terminal 和资源栏，再比较两个 `save-error` 场景。两份 JSON 分别记录颜色比值和已经生成的快照。
+
+若首先报字体摘要失败，回到 G12 处理本机生成图集与锁定图集之间的差异。若已经编译完 C 检查却一直没有第一条通过结果，可在另一终端对刚启动的测试进程取样。本次 Apple Silicon 复跑在默认 Apple Clang 的 ASan 初始化停住，栈顶仍在运行时装载和分配器中。已有 Homebrew LLVM 的环境可以用当前安装的 SDK 重跑这条检查。以下命令在学习目录根执行，结束后环境设置随子 shell 退出。
+
+```sh
+(
+    set -eu
+    mkdir -p build
+    export SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
+    export MACOSX_DEPLOYMENT_TARGET="$(xcrun --sdk macosx --show-sdk-version)"
+    export AIRI_LLVM_CLANG="$(brew --prefix llvm)/bin/clang"
+    cat > build/clang-with-sdk <<'SH'
+#!/bin/sh
+exec "$AIRI_LLVM_CLANG" --no-default-config -isysroot "$SDKROOT" \
+    -mmacosx-version-min="$MACOSX_DEPLOYMENT_TARGET" "$@"
+SH
+    chmod +x build/clang-with-sdk
+    export AIRI_CC="$PWD/build/clang-with-sdk"
+    PYTHONPATH=scripts python3 -c 'from ui_preview import check_frontend; check_frontend()'
+)
+```
+
+`AIRI_CC` 由项目工具传给 Make。封装脚本保留测试原有的 ASan 与 UBSan 参数，只补足本机编译器、SDK 和最低系统版本。回到同一个报告目录确认这一次确实生成新结果。
 
 本节完成后运行`./airios test --graphics`，复用K12的等待器，在真实guest经PS/2切换两次主题并保存对应画面；`./airios test`仍只走串口主线。

@@ -1,6 +1,6 @@
 # G12 · 把八套字体转成可以绘制的字符
 
-像素观察图已经能画矩形与线段，但把字符A的编号65写进像素内存不会形成字母。显示一行`AiriOS / iii WWW 0123`需要两份信息：每个字符的笔画覆盖哪些像素，以及下一个字符从哪里开始。现在生成八套固定字体数据，让同一字符串以小字、正文、标题、代码和大读数显示在一张图中。
+G11 能把某个像素写成粉色。要在同一画布上写一个 `A`，程序还需要知道哪些位置属于笔画，以及下一个字母从哪里开始。运行本章的主机程序以后，同一行 `AiriOS / iii WWW 0123` 会以八种字体参数出现在 `build/fonts.ppm` 中。比较其中的 `i` 和 `W`，就能看到有的字体给每个字符留同样宽度，有的字体让游标按各自的间距前进。
 
 <a id="glyph-model"></a>
 
@@ -188,7 +188,34 @@ build/font-env/bin/python scripts/font_atlas.py  # 从锁定轮廓重新生成�
 Atlas: 94785 bytes / 8 faces
 ```
 
-`frontend/assets/font-atlas.h`的SHA-256为`aaf2aa574cd663809d864aed4d712cc5790cb5b03d9a5935b8481f8091c29f27`，与依赖锁中的图集摘要相同。它是生成资产，手敲内容是生成器和锁文件，覆盖率数组由上述输入与配方产生。
+本机 x86-64 Linux 使用 Pillow 12.3.0 和 FreeType 2.14.3 时，也生成了 94785 个覆盖率字节。这个头文件的 SHA-256 为 `3f70150897ec06d625a7f5f027809dbd71a5d020dec15f79ac2519f443265604`，原字体和许可文件的摘要均通过，生成的数组中少数数值与参考版本不同。本章的 C 观察可以直接读取本机生成的图集。G24 的完整图形入口及 G26 还会核对生成头文件的身份，见 `config/deps.lock.json` 中的 `atlas_sha256`。
+
+<a id="restore-locked-atlas"></a>
+
+如果学习目录里的图集与锁定值不同，先保留生成结果，再取参考仓库已提交的图集。以下命令在学习目录根执行，`AIRI_TUTORIAL_SOURCE` 指向已取回 `gui` 分支的完整参考仓库。校验在复制前执行，锁文件仍给出同一个接收条件。
+
+```sh
+sh -eu <<'SH'
+reference="${AIRI_TUTORIAL_SOURCE:-$HOME/Projects/Airi-OS-Test}"
+mkdir -p build
+git -C "$reference" show a45d46e294d21417cf617bab35feb2b11c979e79:frontend/assets/font-atlas.h > build/font-atlas.locked.h
+python3 - <<'PY'
+from hashlib import sha256
+from pathlib import Path
+import json
+
+lock = json.loads(Path('config/deps.lock.json').read_text())
+expected = lock['frontend_fonts']['atlas_sha256']
+actual = sha256(Path('build/font-atlas.locked.h').read_bytes()).hexdigest()
+if actual != expected:
+    raise SystemExit(f'Atlas checksum mismatch: {actual}')
+PY
+cp frontend/assets/font-atlas.h "$(mktemp build/font-atlas.generated.XXXXXX)"
+cp build/font-atlas.locked.h frontend/assets/font-atlas.h
+SH
+```
+
+如果本地 Git 没有上述对象，在参考工程先执行 `git fetch origin gui`。两份头文件都可保留以便比较，后面的图形检查读取的是 `frontend/assets/font-atlas.h`。
 
 ## 在已有背景上混合字形
 

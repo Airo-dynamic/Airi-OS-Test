@@ -2,7 +2,7 @@
 
 Terminal 和 System 已能在窗口里读取状态。接下来让 Files 画出 telemetry 目录中的六条记录，让 Editor 画出其中 main.lua 的正文。两种画面都由主机观察程序生成：每次启动先查询目录、读取初始文档，再按应用参数选择这一帧画什么。
 
-这次先把读取与显示接通。Files 的排序只改变文件行的位置，Editor 继续按读入成功时保存的服务 id 指认文档。列表上的 Open、编辑器的 Save 和 Run 仍只绘制外观，输入与保存路径在后续接入。
+先比较两个进程的画面。运行本章的桌面观察程序并选择 Files，六条记录来自同一次目录查询。选择 Editor 时进程会重做初始化，从服务编号为 1 的 `main.lua` 读出正文，第一行是 `-- Read a series and write a summary`。以后改变 Files 的排序，这个编号仍能找到同一份正文。G17 会用它保存工作副本，本章先接通读取和显示。
 
 <a id="document-copies"></a>
 
@@ -534,6 +534,12 @@ void ui_editor_draw(struct ui_desktop *s, struct ui_rect r) {  // 将文档字�
                     u_rect(tx, y + 3, 1, 19, U_BLUE);  // 用当前主题强调色标记写矩形，起点(tx,y + 3)，尺寸1×19像素
                 tx += 10;  // 等宽ASCII字符下一列右移10像素
             }
+```
+
+同一行的最后一个字节画完后，还可能有一个光标位置。例如把光标停在 `main.lua` 第一行的最后一个字符后，循环已经没有下一个字符可供检查。此时单独比较行末的文档偏移和 `cursor`，然后才结束这行、跳过换行并更新下一行起点。
+
+<!-- append: frontend/apps/editor.c -->
+```c
             if (idx + (unsigned)(end - p) == s->cursor)  // 光标在当前行最后字符后面时仍需画文尾竖线
                 u_rect(tx, y + 3, 1, 19, U_BLUE);  // 用当前主题强调色标记写矩形，起点(tx,y + 3)，尺寸1×19像素
             y += 24;  // 当前可见文档行完成，下一行下移24像素

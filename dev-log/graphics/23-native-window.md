@@ -1,6 +1,6 @@
 # G23 · 把共享 C 前端接到 macOS 的真实窗口
 
-共享绘图已经输出Day/Night窗口，指针观察程序也验证了按下与释放。macOS 适配层现在创建真实窗口，把鼠标与按键转换成 ui_pointer/ui_key，再将共享 C 绘制的像素交给 macOS 的界面框架 Cocoa 显示。Linux 仍可以运行可移植的 PPM 与核心测试。
+G22 在一块主机像素数组中看到 Save 变色。那个程序自己提供鼠标位置和按压顺序。本章在 macOS 打开同一套 Editor，用系统鼠标移到 Save 上，或者按 Command-S 保存，观察同一个文档。共享 C 代码仍处理保存、窗口和绘图，Cocoa 负责把实际按键交进来，再显示 C 画出的结果。
 
 前面的观察程序用固定 C 调用发送确定事件；交互程序改由 macOS 送入真实鼠标和键盘事件。平台创建窗口、取得输入并显示像素，共享 C 核心继续保存文档和计算绘图；两部分运行在同一个主机进程，传函数参数即可交接。
 
@@ -240,6 +240,12 @@ Command/Ctrl 统一为快捷动作，Alt-Tab 切窗口。普通键入循环会�
         default:  // 当前码元不匹配此组快捷键，保持 key 为零。
             break;  // 当前匹配已完成，停止这一层循环或分支。
         }
+```
+
+继续追加同一个 `keyDown:`。上半段已经把 Command-S 记为 `UI_SAVE_KEY`，接下来只在没有 Command 或 Control 时挑选普通功能键。比如 F5 转为 `UI_RUN_KEY`，Page Down 直接把当前应用向下卷十行，无须给正文插入一个字符。
+
+<!-- append: frontend/platform/macos/preview.m -->
+```objective-c
     } else if (c == NSTabCharacter && (e.modifierFlags & NSEventModifierFlagOption))  // 没有 Command/Ctrl 时，Option-Tab 对应窗口切换。
         key = UI_NEXT_WINDOW;  // 登记共享核心的切换窗口事件。
     else  // 未匹配组合快捷键时，继续识别普通功能键
@@ -474,6 +480,8 @@ else  # 当前平台没有 Cocoa，保留可移植 C 观察路径
 fi
 ```
 
-macOS 得到 `build/workspace.ppm`，此时内容是单个最大化Editor；文件名只是主机输出路径。执行 `./build/ui/airios-ui` 打开交互窗口：Files 与 Editor 使用同一内存服务，保存后刷新可见，F5 返回执行服务未连接。关闭程序后文件重置。
+在 macOS 打开生成的 `build/workspace.ppm`，应看到 1280 × 800 的画面和最大化的 Editor。快照参数会让程序画完就退出。要走实际输入事件，在 macOS 的图形会话中直接从学习目录执行 `./build/ui/airios-ui`。打开 `main.lua`，修改一个字符并按 Command-S，再回 Files 打开同一个文件确认文字仍在。按 F5 时会看见执行服务未连接，关闭整个进程并重开则重新取得初始文件。
+
+没有生成文件时先看构建输出。如果已经链接过 Cocoa，运行带 `--snapshot` 的命令可以单独定位绘图路径；快照成功、交互窗口却未出现时，检查命令是否运行于有窗口可用的 macOS 会话。
 
 真实鼠标现在能操作共享状态。回到 QEMU 时继续使用 C 绘图与窗口逻辑，Cocoa 只留在主机适配层。
