@@ -1,10 +1,8 @@
 # K45 · 将分散缓冲区交给同一次显式偏移 I/O
 
-从 K44 继续。read/pwrite 已保留错误与实际字节数，但数据常分在几个对象里：一个请求头、一段内容、一个校验尾。为了写一次文件，调用方不必先把所有内容拼进自己的一块连续数组。BOSS 的向量写路径也会遇到这种描述数组与缓冲区寿命问题。
+K44 把 300 字节分成两个连续范围来写，单次调用接受的是一个地址和一个长度。L04 则在 Linux 上用一次 `pwritev()` 把几段分开的数据交给文件。本章把显式偏移的向量读写加到 AiriOS。输入 `vector` 后，程序把 `ab`、`CDE`、`f` 从三个数组位置交给一次写调用，RAM 文件 `/vector` 从偏移 0 得到 `abCDEf`。
 
-本节沿 `sh → vector → pwritev → preadv → 坏后项 → sh` 提供显式偏移的向量操作。用户传最多八个地址/长度记录，内核先复制描述，验证本次前缀，之后聚合或分散；文件层只调用一次。仍是同步、单CPU、RAM文件，实际一次最多256字节，不是零拷贝或异步注册。
-
-当前不提供阻塞流的 readv/writev。它们需要在阻塞期间持有描述与输入快照，不能借本节局部栈跨调度。已有普通read/write和管道等待保持，显式偏移向量对流明确返回ESPIPE。
+程序再从偏移 1 一次读入容量为 2、4、1 的三段输出。当前位置之后只有五字节，第一段得到 `bC`，第二段只得到 `DEf`，剩下的两个位置应继续是 `?`。接下来把两项中的第二项换成坏地址，即使第一项原本可写，内核也要在改动文件和输出前拒绝。下面按描述数组、所需数据前缀和文件层三次交接处理这两条路径。
 
 <a id="vector-prefix"></a>
 ## 向量描述缓冲区，返回值描述串联前缀
@@ -315,89 +313,25 @@ ssize_t pwritev(int fd, const struct iovec *vectors, int count, off_t offset); /
 ```
 
 <details>
-<summary>labs/airios/libc/posix.c 的完整终点</summary>
+<summary>用户库加入向量接口</summary>
 
-<!-- write: labs/airios/libc/posix.c -->
+<!-- replace: labs/airios/libc/posix.c -->
+<!-- before -->
 ```c
-#include <airi_libc.h> // 原始调用仍返回内核负错误，不自行修改errno。
-#include <errno.h> // 可修改错误左值由本地槽提供。
-#include <fcntl.h> // 源码标志进入原始ABI前显式转换。
+#include <unistd.h> // 导出当前已提供的POSIX风格类型与函数。
+#include <limits.h> // LONG_MAX限制可表示的单次字节数。
+```
+<!-- after -->
+```c
 #include <unistd.h> // 导出当前已提供的POSIX风格类型与函数。
 #include <sys/uio.h> // 标准源码iovec布局对应固定宽度原始描述。
 #include <limits.h> // LONG_MAX限制可表示的单次字节数。
-static _Thread_local int error_number; // 零初值来自PT_TLS.tbss，每个进程/未来线程应各自持有。
-int *__airi_errno_location(void) { // 不把进程号当数组下标，直接使用编译器本地地址。
-    return &error_number; // 宏解引用后成为可赋值int左值。
-}
-static long result(long value) { // 只转换原始接口返回，不解释buffer或文件内容。
-    if (value < 0) { // 当前内核这些接口以负数表示明确错误。
-        errno = (int)-value; // 正错误号保存在当前执行者的本地槽。
-        return -1; // C调用方先看返回值，再读取errno。
-    }
-    return value; // 成功不清errno，也不把短字节数扩成请求长度。
-}
-static long invalid(int error) { // 用户库本地拒绝与内核错误使用同一结果约定。
-    errno = error; // 参数验证没有发起内核副作用。
-    return -1; // 调用方仍看到统一失败返回。
-}
-static size_t prefix(size_t bytes) { // 单次内核副本上限，不在库中变成长时间填满循环。
-    return bytes > 256 ? 256 : bytes; // 短操作由调用者决定下一步与缓冲区寿命。
-}
-ssize_t read(int fd, void *buffer, size_t bytes) { // 对有界内核接口进行一次实际尝试。
-    if (bytes > LONG_MAX) // 超出ssize_t范围采用本实现明确的参数错误策略。
-        return invalid(EINVAL); // 不先截短一个不可表示的请求。
-    return result(airi_read((unsigned)fd, buffer, prefix(bytes))); // 负fd转换后由内核完整范围检查为EBADF。
-}
-ssize_t write(int fd, const void *buffer, size_t bytes) { // 成功可能只处理可完成前缀。
-    if (bytes > LONG_MAX) // 不让返回值容量与输入不一致。
-        return invalid(EINVAL); // 无系统调用副作用。
-    return result(airi_write((unsigned)fd, buffer, prefix(bytes))); // 只提交一次，不掩盖部分进展。
-}
-ssize_t pread(int fd, void *buffer, size_t bytes, off_t offset) { // 显式偏移使用当前有符号接口。
-    if (offset < 0 || bytes > LONG_MAX) // 不将负数转换成巨大的合法无符号偏移。
-        return invalid(EINVAL); // 共享位置保持。
-    return result(airi_pread((unsigned)fd, buffer, prefix(bytes), (uint64_t)offset)); // 内核仍检查FD、跨度和文件范围。
-}
-ssize_t pwrite(int fd, const void *buffer, size_t bytes, off_t offset) { // 位置和实际前缀分别传递。
-    if (offset < 0 || bytes > LONG_MAX) // 与pread使用相同参数策略。
-        return invalid(EINVAL); // 不写任何字节。
-    return result(airi_pwrite((unsigned)fd, buffer, prefix(bytes), (uint64_t)offset)); // 不移动共享文件位置。
-}
-int open(const char *path, int flags, ...) { // 兼容带mode参数的源码调用，RAM模型当前没有权限字段。
-    if ((flags & ~(O_ACCMODE | O_CREAT | O_TRUNC | O_CLOEXEC)) || (flags & O_ACCMODE) == 3) // 未实现标志不能静默忽略，访问枚举3无效。
-        return (int)invalid(EINVAL); // mode本轮不参与权限判定，不读取可选参数。
-    unsigned raw = (flags & O_ACCMODE) == O_RDONLY ? AIRI_READ : (flags & O_ACCMODE) == O_WRONLY ? AIRI_WRITE : AIRI_READ | AIRI_WRITE; // O_RDONLY为0，不能按非零位判断可读。
-    if (flags & O_CREAT) // 源码常量与原始内核常量分别解释。
-        raw |= AIRI_CREATE; // 尚未进行创建。
-    if (flags & O_TRUNC) // 具体写权限仍由内核原子检查。
-        raw |= AIRI_TRUNCATE; // 不在库中先清文件。
-    if (flags & O_CLOEXEC) // 描述符表项标志。
-        raw |= AIRI_CLOEXEC; // 成功exec才关闭。
-    return (int)result(airi_open(path, raw)); // 失败路径、FD分配与名称所有权仍在内核。
-}
-int close(int fd) { // 不自行记一份可能过期的FD表。
-    return (int)result(airi_close((unsigned)fd)); // 0成功，-1加当前errno失败。
-}
-int dup(int fd) { // 新表项共享对象及偏移，但不是复制文件内容。
-    return (int)result(airi_dup((unsigned)fd, 0)); // 新表项不继承CLOEXEC。
-}
-int pipe(int ends[2]) { // 直接交用户输出，内核在创建资源前验证完整范围。
-    _Static_assert(sizeof(int) == sizeof(unsigned), "pipe ABI integer width"); // 两个整数与原始ABI保持字节布局一致。
-    return (int)result(airi_pipe((unsigned *)ends, 0)); // 阻塞模式；不借局部数组后再冒险写坏用户指针。
-}
-off_t lseek(int fd, off_t offset, int whence) { // 尚无文件长度/当前位置查询，不虚构完整定位能力。
-    if (offset < 0 || (whence != SEEK_SET && whence != SEEK_CUR && whence != SEEK_END)) // 先拒绝明显非法输入。
-        return invalid(EINVAL); // 未修改共享位置。
-    if (whence != SEEK_SET) // 常量存在不表示操作已经实现。
-        return invalid(ENOSYS); // 调用方可明确识别当前缺口。
-    return result(airi_seek((unsigned)fd, (uint64_t)offset)); // 返回实际绝对位置。
-}
-pid_t getpid(void) { // 当前原始getpid不会失败，仍复用一致转换。
-    return result(airi_getpid()); // 使用可容纳完整内核PID的有符号类型。
-}
-void _exit(int code) { // 直接退出，不提供完整C标准exit或析构流程。
-    airi_exit((unsigned)code); // 原内核按低八位编码普通退出值。
-}
+```
+
+**在同一文件末尾追加两种向量调用。** `preadv()` 的 `vectors` 指向原用户描述数组。库先拒绝负段数或负偏移，随后将数组地址交给原始调用，内核负责读入并核对各项。成功返回的 5 描述文件实际交出的前缀，库不会将它扩成所有段的请求长度。
+
+<!-- append: labs/airios/libc/posix.c -->
+```c
 
 _Static_assert(sizeof(struct iovec) == sizeof(struct airi_iovec), "iovec ABI size"); // 当前目标指针与size_t都是64位。
 _Static_assert(offsetof(struct iovec, iov_base) == offsetof(struct airi_iovec, address), "iovec base offset"); // 第一项按地址数字读取。
@@ -448,6 +382,12 @@ int main(void) { // 所有缓冲区都在真实用户页内，未由宿主注入
         return 3; // 短返回总数不能变成每段都填满。
     if (read(fd, c, 1) != 1 || c[0] != 'a') // 前面的显式读写都不能改变原offset0。
         return 4; // preadv不是先seek再read。
+```
+
+**追加短写和 256 字节前缀两项检查。** 先从容量 1024 的文件偏移 1022 写入，只有 `ab` 能放进去。然后让两个 200 字节的来源在偏移 0 开始写，一次应交出第一段的 200 字节和第二段的前 56 字节。再将 256 字节分散到总长 300 的缓冲，末尾 44 字节仍应保持原样。
+
+<!-- append: labs/airios/vector-probe.c -->
+```c
     if (pwritev(fd, input, 2, 1022) != 2) // RAM上限1024导致短写恰好结束在第一项。
         return 5; // 不将文件容量限制伪装为全部完成。
     if (preadv(fd, output, 3, 1022) != 2 || memcmp(a, "ab", 2)) // 实际读回最后两字节。
@@ -463,6 +403,12 @@ int main(void) { // 所有缓冲区都在真实用户页内，未由宿主注入
     for (unsigned i = 0; i < 300; ++i) // 比较完整输出，含未触及尾部。
         if (data[i] != (i < 200 ? 0x31 : i < 256 ? 0x79 : '?')) // 200之后进入第二个来源，256以后保持哨兵。
             return 9; // 不让scatter覆盖额外字节。
+```
+
+**追加坏描述和关闭清理。** 写入被拒绝后，从文件偏移 0 读到的仍是原来的 `0x31`。读入被拒绝后，第一个输出位置仍存着 `?`。最后把 16 字节描述放到用户页最后 8 字节开始的位置，只有地址字段可读，长度字段跨入下一未映射页。内核复制完整描述时必须发现失败。
+
+<!-- append: labs/airios/vector-probe.c -->
+```c
     struct iovec bad[2] = {{"Z", 1}, {(void *)(uintptr_t)0xffff800000000000ull, 1}}; // 第一项合法，第二项在本次实际前缀内非法。
     if (pwritev(fd, bad, 2, 0) != -1 || errno != EFAULT || pread(fd, c, 1, 0) != 1 || c[0] != 0x31) // 写前完整检查，不能留下第一项Z。
         return 10; // 逐项发普通write会在这里暴露半次副作用。

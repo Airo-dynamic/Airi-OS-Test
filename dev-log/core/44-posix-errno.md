@@ -1,10 +1,8 @@
 # K44 · 在用户库将负错误变成 errno，保留实际短操作
 
-从 K43 继续。编译器生成的本地变量已有真实运行环境，可以给用户库保存当前执行者的错误状态。已有 airi_read 等原始封装直接返回−9、−14；普通 POSIX 风格源码则通常检查返回−1，再读 errno。本节把转换放进用户库，内核 ABI 和既有原始封装保持。
+K43 的用户程序可以在 C 中写一个属于当前执行者的变量，进入程序时由 ELF 模板建立初值。现在用这个位置保存 C 程序的 `errno`。原有 `airi_read(-1, buffer, 1)` 会直接从内核拿到 `-9`；如果调用通常的 `read()`，函数先返回 `-1`，再由程序读取 `errno`，得到 `EBADF`。下面让 AiriOS 的用户库提供这组源码接口，调用号和内核返回值仍沿用原始接口。
 
-沿 `sh → libc → 文件与管道 → fork → 各自错误 → exec libc-reset → wait` 实际运行。新增 errno、open/read/write/pread/pwrite/close/dup/pipe、有限 lseek、getpid 和 _exit。它是明确列出的源码接口子集，没有完整 POSIX、stdio、malloc、信号、线程或持久文件系统。
-
-这份库显式链接到需要它的用户程序。早期手工FS程序不带errno，4KiB极限TLS实验也不额外混入错误槽；内核仍不链接用户库或宿主 libc。所有文件完成后再运行，图形无前置。
+在 `sh>` 运行 `libc` 时，先把 300 字节分两次写进 RAM 文件 `/abi`。库第一次最多交出 256 字节，程序根据返回值再传剩余 44 字节。读到文件尾得到 0，即使本地错误槽仍保留旧值 `EBUSY`，这次读也已正确结束。随后让父子在各自的错误槽写入不同错误，最后由孩子执行 `libc-reset`，观察新映像怎样重新取得错误初值。
 
 <a id="errno-result"></a>
 ## 先判断返回值，再读取当前错误
@@ -141,7 +139,7 @@ void _exit(int code) __attribute__((noreturn)); // 不运行stdio刷新或析构
 
 pread/pwrite同样只尝试一次，并保留明确偏移；它们不改共享文件位置，不用seek加read模拟。pipe直接把调用方的两个整数输出地址交内核检查，不能先在库局部数组创建端点，再写坏用户地址造成程序故障和资源泄漏。int/unsigned当前宽度一致，由静态断言固定。
 
-新建 libc/posix.c。result负责负错误转换，invalid处理库本地参数错误，prefix只决定一次提交的长度；成功分支均不改错误槽。原始 airi_ 包装仍不设置errno，应用可以明确选择其中一层。
+**新建 `labs/airios/libc/posix.c`。** 先建立错误槽及其两处写入点。`result()` 收到正常返回值就原样交回调用者；收到内核返回的负错误时，把相反数写进当前 `error_number`。库在发出调用之前认出的参数错误则由 `invalid()` 直接保存，例如长度大于 `LONG_MAX`。两种来源最终都给 C 调用者一个 `-1`。
 
 <!-- write: labs/airios/libc/posix.c -->
 ```c
@@ -168,6 +166,12 @@ static long invalid(int error) { // 用户库本地拒绝与内核错误使用�
 static size_t prefix(size_t bytes) { // 单次内核副本上限，不在库中变成长时间填满循环。
     return bytes > 256 ? 256 : bytes; // 短操作由调用者决定下一步与缓冲区寿命。
 }
+```
+
+**追加读写及显式偏移。** `write(fd, input, 300)` 只调用一次 `airi_write(fd, input, 256)`，其返回 256 后由用户程序算出 `input + 256` 与剩下的 44 字节。`pread()` 和 `pwrite()` 则多传偏移，检测到负数会在库里立即返回 `EINVAL`，共享打开对象的位置还原样保留。
+
+<!-- append: labs/airios/libc/posix.c -->
+```c
 ssize_t read(int fd, void *buffer, size_t bytes) { // 对有界内核接口进行一次实际尝试。
     if (bytes > LONG_MAX) // 超出ssize_t范围采用本实现明确的参数错误策略。
         return invalid(EINVAL); // 不先截短一个不可表示的请求。
@@ -188,6 +192,12 @@ ssize_t pwrite(int fd, const void *buffer, size_t bytes, off_t offset) { // 位�
         return invalid(EINVAL); // 不写任何字节。
     return result(airi_pwrite((unsigned)fd, buffer, prefix(bytes), (uint64_t)offset)); // 不移动共享文件位置。
 }
+```
+
+**追加其余入口。** 把 `O_RDONLY` 这种值为零的访问模式解释成原始 `AIRI_READ`，另外逐个映射创建、截断及执行时关闭。拷贝文件编号由原来的 `airi_dup()` 实现；管道直接把调用者的数组交给核验。最后的 `lseek()` 只接受本章已支持的 `SEEK_SET`，K46 将实现另两种定位。
+
+<!-- append: labs/airios/libc/posix.c -->
+```c
 int open(const char *path, int flags, ...) { // 兼容带mode参数的源码调用，RAM模型当前没有权限字段。
     if ((flags & ~(O_ACCMODE | O_CREAT | O_TRUNC | O_CLOEXEC)) || (flags & O_ACCMODE) == 3) // 未实现标志不能静默忽略，访问枚举3无效。
         return (int)invalid(EINVAL); // mode本轮不参与权限判定，不读取可选参数。
@@ -228,7 +238,7 @@ void _exit(int code) { // 直接退出，不提供完整C标准exit或析构流�
 <a id="posix-workload"></a>
 ## 在同一程序中比较短读、EOF、EAGAIN与错误
 
-新建 posix-probe.c。先创建RAM文件/abi，留下旧 errno=EBUSY，分两次写300字节，再分两次读回全部内容，检查EOF0没有被旧错误值掩盖。显式偏移读写之后再做普通read，确认共享位置没移动；坏输出指针返回EFAULT后，下一次read仍从原位置继续。
+**新建 `labs/airios/posix-probe.c`。** 先写新映像的初值检查、`libc-reset` 的单独分支以及普通入口的文件读写。返回 232 表示 `/abi` 没有按预期以 0 结束或旧错误槽被改变，返回 235 表示坏地址检查破坏了下一次读取的位置。两处都从实际返回的字节和 `errno` 一起核对。
 
 随后验证负偏移、未实现相对定位、关闭后EBADF、缺名称ENOENT、访问枚举3拒绝。dup别名应共享偏移，关闭原FD后别名继续；只读/seed仍不能用写模式打开。管道保留64字节短操作与EOF；非阻塞端点暂用原始接口建立，再由标准名字read观察−1/EAGAIN。坏pipe输出必须在内核创建资源前拒绝。
 
@@ -271,6 +281,12 @@ int main(int argc, char **argv) { // 同一ELF另以libc-reset观察exec后的�
         return 234; // 显式偏移不是先seek再write的别名。
     if (read(fd, (void *)(uintptr_t)0xffff800000000000ull, 1) != -1 || errno != EFAULT || read(fd, output, 1) != 1 || output[0] != input[2] || errno != EFAULT) // 坏输出在消费偏移前拒绝，后一次成功保留旧错误。
         return 235; // 不让包装破坏原内核错误原子性。
+```
+
+**追加文件和两种管道的边界。** 关闭原 FD 后，还可以用 `dup()` 的别名接着读 `c`。空管道上，最后一个写端关闭后得到 EOF 0；仍有写端且从非阻塞读端读取时，函数返回 `-1` 并写 `EAGAIN`。测试这些结果时，调用者都先看本次返回值。
+
+<!-- append: labs/airios/posix-probe.c -->
+```c
     if (pread(fd, output, 1, -1) != -1 || errno != EINVAL || lseek(fd, 0, SEEK_CUR) != -1 || errno != ENOSYS) // 本地负参数和当前未实现操作明确区分。
         return 236; // 不虚构完整POSIX定位。
     if (close(fd) || close(fd) != -1 || errno != EBADF || open("/missing", O_RDONLY) != -1 || errno != ENOENT || open("/seed", O_ACCMODE) != -1 || errno != EINVAL) // 真实内核错误和库参数错误都转换为-1+正errno。
@@ -294,6 +310,12 @@ int main(int argc, char **argv) { // 同一ELF另以libc-reset观察exec后的�
     if (pipe((int *)(uintptr_t)0xffff800000000000ull) != -1 || errno != EFAULT) // 坏输出必须在创建FD前拒绝。
         return 241; // 不能在用户库里先创建局部管道再因写坏指针而崩溃。
     airi_puts("[LIBC_IO_OK] short=256 pipe=64 eof=zero offset=preserved bad_buffer=unchanged\n"); // 有界文件与错误路径都已实际运行。
+```
+
+**追加父子错误槽和 exec 后的重建。** fork 先复制 `EBUSY`，父亲再通过打开不存在的名字得到 `ENOENT`，孩子通过坏编号得到 `EBADF`。时钟切换之后，各自仍用刚才的错误。孩子给编号 0 绑定一份执行时关闭的文件，替换为 `libc-reset` 后，错误初值和该表项的关闭分别由前面的入口分支核对。
+
+<!-- append: labs/airios/posix-probe.c -->
+```c
     errno = EBUSY; // fork应复制当前错误值，并在此后各自改变。
     long child = airi_fork(); // 原始进程接口仍保留负错误，不自动改errno。
     if (child < 0 || errno != EBUSY) // 父子都须先继承16。
@@ -325,7 +347,7 @@ int main(int argc, char **argv) { // 同一ELF另以libc-reset观察exec后的�
 ```
 
 <a id="posix-link"></a>
-## 显式选择运行库，不把它偷偷带进原始实验
+## 需要标准文件接口的程序各自链接用户库
 
 为 user.c 目录添加 libc/libc-reset，并在 images.S 嵌入同一份真实ELF。两者按 argv[0] 选择首次运行或默认错误槽检查，成功exec仍从新入口开始，PID保持。内核服务、系统调用号和文件对象机制均不因标准名字包装改变。
 

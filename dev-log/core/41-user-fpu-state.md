@@ -1,10 +1,8 @@
 # K41 · 让浮点与向量寄存器也属于当前进程
 
-从 K40 继续。时钟已经可以在任意用户指令间切换进程，但目前返回现场只包含通用寄存器。普通 C 的 `double result = input * scale` 在 x86-64 上就会使用另一组寄存器；如果父子只恢复 RAX、RSP 和 RIP，恢复执行时可能继续使用另一个进程留下的浮点值。单 CPU 也需要隔离这部分状态。
+K40 的时钟和设备都可能在一条用户指令之后打断进程。假如父进程刚把浮点数 3.25 装入 XMM 寄存器，孩子在它恢复执行以前也用过这个寄存器，父亲接下来的乘法还得得到 6.5。此前的陷入现场会保留 RAX、RSP 和下一条指令地址，XMM 和 x87 的值仍留在 CPU 中，切换到另一个进程时还需要成组保存和恢复。
 
-本节沿 `sh → simd → fork → 各自计算 → exec simd-reset → wait → sh` 补齐这条边界。用户 C 开放 SSE2，内核 C 保持只用通用寄存器。每进程取得独立状态页，进入内核先保存，返回选定用户前恢复；fork 复制，成功 exec 重新初始化，失败 exec 保留，退出按所有权归还。
-
-本节仍为单核、八进程、静态 ELF；不引入线程、TLS、AVX 或动态链接。下面的内核、探针和构建修改全部完成后再运行，图形支线没有前置。
+本章在 `sh>` 输入 `simd`。父子给 XMM15 和浮点控制寄存器留下不同值，让时钟在各自计算中打断它们，再核对恢复执行时还是自己的数据。孩子还将尝试一次失败的映像替换，再进入 `simd-reset` 观察真正的新程序初值。下面先建立内核持有的状态页，之后再用原来可执行的 fork、exec 和 wait 逐步验证其寿命。
 
 <a id="fpu-state-shape"></a>
 ## 一次乘法除了 RAX，还需要保存什么
@@ -565,6 +563,12 @@ spin 探针使用父子不同的 double 字节模式，同时保留不同的 x87
     jne \failed /* 原非空x87数据必须仍为1。 */
     fstp %st(0) /* 弹出原值，让探针返回时不留下栈元素。 */
 .endm /* 结束状态核对。 */
+```
+
+**追加从同一次 fork 返回的探针。** 先把调用者的控制字保存到栈上，再用 `SET_PROBE` 写入本次特征。内核收到调用号 6 后将父状态复制给孩子，两边都会从同一条 `int $0x80` 之后继续。`CHECK_PROBE` 先确认双方都取得 `0x123456789abcdef0`，最后才把保存起来的 RAX 交给 C，让 C 根据 PID 或零值选分支。
+
+<!-- append: labs/airios/simd-probe.S -->
+```asm
 .global airi_simd_fork_probe /* 同一次int80后父子都先检查，再返回C。 */
 .type airi_simd_fork_probe,@function /* 普通用户C调用约定。 */
 airi_simd_fork_probe: /* 无参数，返回真正fork的PID/0或探针错误。 */
@@ -589,6 +593,12 @@ fork_failed: /* 失败不会在内核中伪造状态。 */
     addq $24, %rsp /* 恢复调用者栈。 */
     ret /* C工作负载报告失败。 */
 .size airi_simd_fork_probe,.-airi_simd_fork_probe /* 函数边界。 */
+```
+
+**追加失败 exec 的探针。** 实参换为目录里的 `broken`，RAX 换为调用号 7。加载器拒绝该 ELF 后仍应回到原先的寄存器环境。探针先把内核返回的 `-8` 留在 R8；只有 `CHECK_PROBE` 核对失败时，才换成本探针的 `-202`，因此用户程序能分辨装载拒绝与状态损坏。
+
+<!-- append: labs/airios/simd-probe.S -->
+```asm
 .global airi_simd_bad_exec /* 完整环境跨失败exec继续存在。 */
 .type airi_simd_bad_exec,@function /* 返回原exec错误或探针错误。 */
 airi_simd_bad_exec: /* 直接系统调用避免普通C函数的caller-saved XMM规则干扰。 */
@@ -614,6 +624,12 @@ exec_failed: /* 只有状态不符合才走这里。 */
     addq $24, %rsp /* 恢复栈。 */
     ret /* C报告精确路径。 */
 .size airi_simd_bad_exec,.-airi_simd_bad_exec /* 函数边界。 */
+```
+
+**追加实际运行中被时钟打断的循环，先设定本轮环境。** RDI 保存父或子的模式，两个模式的最低位分别为 0 和 1。下面把最低位放进 x87 控制字的第 10 位及 MXCSR 的第 13 位，分别形成可区分的状态。静态模式也写进 x87 与 XMM15 的两个 64 位半部。本函数的栈上另外保存调用者原来的两个控制字，结束前要恢复。
+
+<!-- append: labs/airios/simd-probe.S -->
+```asm
 .global airi_simd_spin /* rdi是模式，esi是有限循环次数，返回0或错误。 */
 .type airi_simd_spin,@function /* 普通C调用，但内部有跨真实抢占的活寄存器。 */
 airi_simd_spin: /* 调用者为父子选择不同的有限double位模式。 */
@@ -638,6 +654,12 @@ airi_simd_spin: /* 调用者为父子选择不同的有限double位模式。 */
     movq %rdi, %xmm15 /* 向量与x87都保持本进程特有模式。 */
     punpcklqdq %xmm15, %xmm15 /* 高半也保持同一模式。 */
     movl %esi, %ecx /* 有界纯计算，不用yield制造主动切换。 */
+```
+
+**追加循环、收尾和只读常量。** 每次从 XMM15 的低半取出的值都和 RDI 比较，迭代之间没有系统调用，时钟可以在任意一轮切走。迭代完再检查高半和两个控制字，并与栈上保存的模式比较 x87 的值。无论成功还是失败，回 C 之前都要恢复调用者的控制环境。
+
+<!-- append: labs/airios/simd-probe.S -->
+```asm
 1: /* 真实PIT可在循环内任意指令打断并切另一个用户。 */
     movq %xmm15, %rax /* 每轮直接观察活寄存器。 */
     cmpq %rdi, %rax /* 与当前用户GPR保存的模式比较。 */

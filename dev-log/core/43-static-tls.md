@@ -1,8 +1,8 @@
 # K43 · 让 C 的本地变量从 ELF 模板建立
 
-从 K42 继续。用户现在能手工分配一个块，将地址交给 FS，再用固定偏移读写。不过普通运行库需要直接写 `_Thread_local int value`，由编译器决定偏移，运行前自动建立每个执行者的初始副本。本节让静态 ELF 的这一条路径实际运行：`sh → ctls → fork → exec ctls-reset → wait → ctls-char → ctls-page`。
+K42 的 `tls` 先申请用户页，再显式设置 FS，最后用 FS:8 访问自己选的位置。现在在普通 C 源文件里直接写 `_Thread_local volatile uint64_t initialized = 42`，进入 `main()` 后第一条对它的读取就应得到 42。程序自己还没有申请本地块或写入 FS，这个地址和初值从哪里来？
 
-这里的 TLS 指 Thread-Local Storage，即线程本地存储，与网络连接的 TLS 加密协议是两个不同概念。当前仍每进程一个线程，所以每个进程先拥有一份；后续共享地址空间的线程还需各自分配本地块。只支持静态 local-exec 模型、最多 4 KiB 模板，不实现动态模块、__tls_get_addr 或 C++ 本地对象构造/析构。
+本章在 `sh>` 输入 `ctls`，沿这个变量追到 ELF 文件里的八个初值字节、链接时确定的偏移，以及内核在真正进入用户代码前建立的页面。程序把 42 改为 99 后 fork，孩子先读到 99；随后孩子替换成同一个 ELF 的新映像，又从初始的 42 开始。这里的 TLS 是线程本地存储（Thread-Local Storage）。当前每进程只有一个执行者，每个程序先取得一份静态实例。
 
 <a id="ctls-template"></a>
 ## 源文件中的一个变量，文件里保存的是模板
@@ -293,7 +293,7 @@ SECTIONS { /* 固定低地址，当前不支持PIE重定位。 */
 
 新建 ctls.c。initialized 有初值42，aligned 有初值7且要求64字节对齐，zero 为73字节零数组。volatile 要求每次实际读写，避免编译器用一个 GPR 值替代整个循环；它不提供线程同步或原子性。本节父子仍分属不同地址空间，不在共享变量上竞争。
 
-main 先核对全部初值、零尾部、地址对齐和 TCB self，然后把值改为99/14再 fork。父子必须先继承这些已修改值，之后才分别改为111/222并纯计算跨时钟。超限真实 ELF 的 exec 返回−8后，旧本地值继续存在。孩子成功 exec 回同一 ELF，以 ctls-reset 的 argv[0] 进入只核对默认值的分支；父 wait 后仍有自己的111/112。
+先写 `initial()`。运行到这个函数时，装载器应该已经设置 FS。C 代码读 `initialized` 得到 42、`aligned` 得到 7，再检查 `zero` 的 73 个字节和 TCB 首项保存的自身地址。下一段每次从新映像进入，都会先通过同一份检查。
 
 父最后继续 exec ctls-char、ctls-page，使大小模板都沿同一个真实 shell 命令完成。成功 exec 不回旧 C 调用链，结束代码由最后的 main 给出。
 
@@ -314,6 +314,12 @@ static int initial(void) { // main在任何修改前观察装载器创建的本�
         return 3; // 本节只支持固定静态块和local-exec模型。
     return 0; // 初始副本与默认布局完整成立。
 }
+```
+
+**追加普通入口和重置入口。** `ctls-reset` 进入后只检查默认值和退出。普通 `ctls` 把变量改为 99 和 14 再调用 fork，孩子此时应继承运行中的内容。之后父子各自写 111 或 222，一轮时钟抢占后继续读同一个 C 符号；不论先运行哪一支，读到的都是各自物理页中的副本。坏映像返回以后也还要保留这些值。
+
+<!-- append: labs/airios/ctls.c -->
+```c
 int main(int argc, char **argv) { // 一份静态ELF以目录名区分普通工作与exec重置观察。
     int error = initial(); // 编译器实际使用FS负偏移读取，不调用手工TLS初始化函数。
     if (error) // 初始环境错误保留不同退出位置。
@@ -341,6 +347,12 @@ int main(int argc, char **argv) { // 一份静态ELF以目录名区分普通工�
         airi_exec("ctls-reset"); // 新副本应重新为42、7和全零。
         return 217; // 成功exec不回旧程序。
     }
+```
+
+**追加父进程的最后检查和后续程序。** 孩子以 `ctls-reset` 结束后，父亲仍用原来那份实例，等到退出 0 并核对 111、112。之后父进程依次换到最小的一字节模板和整页模板，由最后一个程序把结果交还 shell。
+
+<!-- append: labs/airios/ctls.c -->
+```c
     int status = 1; // 同一孩子在新ELF中的实际退出结果。
     if (airi_waitpid(child, &status) != child || status || initialized != 111 || aligned != 112) // 父自己的副本继续活着。
         return 218; // 等待与exec不能覆盖父TLS。
@@ -752,7 +764,7 @@ Mac 仍选旧 Python 时给命令前加 `PATH=/opt/homebrew/bin:$PATH`。交互 
 
 PID 和抢占 tick 仍随实际运行分配，父子输出也可能交错。最后回 shell，可以继续 tls，确认无模板程序仍从 FS=0 开始。退出 shell 后原会话核对页、活堆和FD恢复，运行TLS页不会永久留在页池外。
 
-用 LLVM 的 llvm-readelf -lW 检查 build/normal/user/ctls.elf，可看到 TLS 头的 filesz=0x48、memsz=0x99、align=0x40，以及与数据 LOAD 对应的文件位置。llvm-objdump -r 查看 ctls.o 时，变量处仍是 TPOFF32 重定位；对最终 ctls.elf 使用 -d 则可看到 FS:0 读取及 −0xc0、−0x80、−0x70 等已解析偏移。模板地址0x402000与实际变量地址0x60000000各司其职。
+用 `llvm-readelf -lW build/normal/user/ctls.elf` 找到 TLS 头的 `filesz=0x48`、`memsz=0x99`、`align=0x40`。再对同一 ELF 反汇编，取到 `initialized` 的相对位置 `-0xc0`。运行输出的线程指针是 `0x600000c0`，减去这个偏移量的绝对值就读到 `0x60000000` 上的实例。普通 LOAD 中的 `0x402000` 是模板所在的地址，每次 exec 都能从原文件重新读取它的初值。
 
 当前支持单个静态模块，TCB只有 self 和保留字，无DTV、动态TLS解析、构造器、析构器或共享地址空间线程。此处完成编译器和内核的最小交接，随后可以用 `_Thread_local` 实现错误状态，再继续线程与futex；Linux实验和真实板部署仍独立记录。
 

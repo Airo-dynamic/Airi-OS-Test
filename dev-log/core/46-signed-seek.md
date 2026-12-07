@@ -1,8 +1,8 @@
 # K46 · 在共享打开对象内完成有符号定位
 
-从 K45 继续。文件与显式偏移向量已有真实路径，K44的标准lseek却还只能SEEK_SET，CUR/END返回ENOSYS。现在扩展三种基准，允许合法的负差值，并保留失败后旧位置。原14号绝对定位接口继续存在，新的37号调用承接标准源码语义。
+K45 的 `preadv()` 可以按一次明确的偏移读文件，原描述符的下次读取位置保持不变。现在希望改变这个位置。K44 的 `libc` 已经写入 300 字节的 `/abi`，并从普通编号读到了位置 3。调用 `lseek(fd, -1, SEEK_CUR)` 应把下一次读取位置退到 2；若从文件尾退一字节，应该是 299。此前用户库对这两种基准都返回 `ENOSYS`。
 
-沿同一libc用户程序观察：读取几个字节后向前退一字节，从文件尾退一字节，定位到尾后读EOF，再实际写入扩大文件。定位本身不扩长度，写入产生的空洞要清零；INT64_MIN等差值不能让C代码溢出或改坏共享偏移。
+本章把读取位置、当前文件长度和允许的最大位置都交给同一次文件层调用处理。用 `libc` 继续定位到原文件尾以后，此时读取仍返回 0。直到在 302 写入一个 `Q`，文件才增加到 303 字节，原尾部后面的两个未写位置读回为零。
 
 <a id="seek-object"></a>
 ## 三种基准属于同一个打开对象
@@ -274,75 +274,23 @@ void _exit(int code) __attribute__((noreturn)); // 不运行stdio刷新或析构
 </details>
 
 <details>
-<summary>labs/airios/libc/posix.c 的完整终点</summary>
+<summary>lseek 改走带基准的原始调用</summary>
 
-<!-- write: labs/airios/libc/posix.c -->
+<!-- replace: labs/airios/libc/posix.c -->
+<!-- before -->
 ```c
-#include <airi_libc.h> // 原始调用仍返回内核负错误，不自行修改errno。
-#include <errno.h> // 可修改错误左值由本地槽提供。
-#include <fcntl.h> // 源码标志进入原始ABI前显式转换。
-#include <unistd.h> // 导出当前已提供的POSIX风格类型与函数。
-#include <sys/uio.h> // 标准源码iovec布局对应固定宽度原始描述。
-#include <limits.h> // LONG_MAX限制可表示的单次字节数。
-static _Thread_local int error_number; // 零初值来自PT_TLS.tbss，每个进程/未来线程应各自持有。
-int *__airi_errno_location(void) { // 不把进程号当数组下标，直接使用编译器本地地址。
-    return &error_number; // 宏解引用后成为可赋值int左值。
 }
-static long result(long value) { // 只转换原始接口返回，不解释buffer或文件内容。
-    if (value < 0) { // 当前内核这些接口以负数表示明确错误。
-        errno = (int)-value; // 正错误号保存在当前执行者的本地槽。
-        return -1; // C调用方先看返回值，再读取errno。
-    }
-    return value; // 成功不清errno，也不把短字节数扩成请求长度。
+off_t lseek(int fd, off_t offset, int whence) { // 尚无文件长度/当前位置查询，不虚构完整定位能力。
+    if (offset < 0 || (whence != SEEK_SET && whence != SEEK_CUR && whence != SEEK_END)) // 先拒绝明显非法输入。
+        return invalid(EINVAL); // 未修改共享位置。
+    if (whence != SEEK_SET) // 常量存在不表示操作已经实现。
+        return invalid(ENOSYS); // 调用方可明确识别当前缺口。
+    return result(airi_seek((unsigned)fd, (uint64_t)offset)); // 返回实际绝对位置。
 }
-static long invalid(int error) { // 用户库本地拒绝与内核错误使用同一结果约定。
-    errno = error; // 参数验证没有发起内核副作用。
-    return -1; // 调用方仍看到统一失败返回。
-}
-static size_t prefix(size_t bytes) { // 单次内核副本上限，不在库中变成长时间填满循环。
-    return bytes > 256 ? 256 : bytes; // 短操作由调用者决定下一步与缓冲区寿命。
-}
-ssize_t read(int fd, void *buffer, size_t bytes) { // 对有界内核接口进行一次实际尝试。
-    if (bytes > LONG_MAX) // 超出ssize_t范围采用本实现明确的参数错误策略。
-        return invalid(EINVAL); // 不先截短一个不可表示的请求。
-    return result(airi_read((unsigned)fd, buffer, prefix(bytes))); // 负fd转换后由内核完整范围检查为EBADF。
-}
-ssize_t write(int fd, const void *buffer, size_t bytes) { // 成功可能只处理可完成前缀。
-    if (bytes > LONG_MAX) // 不让返回值容量与输入不一致。
-        return invalid(EINVAL); // 无系统调用副作用。
-    return result(airi_write((unsigned)fd, buffer, prefix(bytes))); // 只提交一次，不掩盖部分进展。
-}
-ssize_t pread(int fd, void *buffer, size_t bytes, off_t offset) { // 显式偏移使用当前有符号接口。
-    if (offset < 0 || bytes > LONG_MAX) // 不将负数转换成巨大的合法无符号偏移。
-        return invalid(EINVAL); // 共享位置保持。
-    return result(airi_pread((unsigned)fd, buffer, prefix(bytes), (uint64_t)offset)); // 内核仍检查FD、跨度和文件范围。
-}
-ssize_t pwrite(int fd, const void *buffer, size_t bytes, off_t offset) { // 位置和实际前缀分别传递。
-    if (offset < 0 || bytes > LONG_MAX) // 与pread使用相同参数策略。
-        return invalid(EINVAL); // 不写任何字节。
-    return result(airi_pwrite((unsigned)fd, buffer, prefix(bytes), (uint64_t)offset)); // 不移动共享文件位置。
-}
-int open(const char *path, int flags, ...) { // 兼容带mode参数的源码调用，RAM模型当前没有权限字段。
-    if ((flags & ~(O_ACCMODE | O_CREAT | O_TRUNC | O_CLOEXEC)) || (flags & O_ACCMODE) == 3) // 未实现标志不能静默忽略，访问枚举3无效。
-        return (int)invalid(EINVAL); // mode本轮不参与权限判定，不读取可选参数。
-    unsigned raw = (flags & O_ACCMODE) == O_RDONLY ? AIRI_READ : (flags & O_ACCMODE) == O_WRONLY ? AIRI_WRITE : AIRI_READ | AIRI_WRITE; // O_RDONLY为0，不能按非零位判断可读。
-    if (flags & O_CREAT) // 源码常量与原始内核常量分别解释。
-        raw |= AIRI_CREATE; // 尚未进行创建。
-    if (flags & O_TRUNC) // 具体写权限仍由内核原子检查。
-        raw |= AIRI_TRUNCATE; // 不在库中先清文件。
-    if (flags & O_CLOEXEC) // 描述符表项标志。
-        raw |= AIRI_CLOEXEC; // 成功exec才关闭。
-    return (int)result(airi_open(path, raw)); // 失败路径、FD分配与名称所有权仍在内核。
-}
-int close(int fd) { // 不自行记一份可能过期的FD表。
-    return (int)result(airi_close((unsigned)fd)); // 0成功，-1加当前errno失败。
-}
-int dup(int fd) { // 新表项共享对象及偏移，但不是复制文件内容。
-    return (int)result(airi_dup((unsigned)fd, 0)); // 新表项不继承CLOEXEC。
-}
-int pipe(int ends[2]) { // 直接交用户输出，内核在创建资源前验证完整范围。
-    _Static_assert(sizeof(int) == sizeof(unsigned), "pipe ABI integer width"); // 两个整数与原始ABI保持字节布局一致。
-    return (int)result(airi_pipe((unsigned *)ends, 0)); // 阻塞模式；不借局部数组后再冒险写坏用户指针。
+pid_t getpid(void) { // 当前原始getpid不会失败，仍复用一致转换。
+```
+<!-- after -->
+```c
 }
 off_t lseek(int fd, off_t offset, int whence) { // 负差值可用于CUR/END，最终位置由内核有界检查。
     if (whence != SEEK_SET && whence != SEEK_CUR && whence != SEEK_END) // 源码未知基准先拒绝。
@@ -350,25 +298,6 @@ off_t lseek(int fd, off_t offset, int whence) { // 负差值可用于CUR/END，�
     return result(airi_seek_from((unsigned)fd, offset, (unsigned)whence)); // 原子地读取共享基准并提交新位置，成功不清errno。
 }
 pid_t getpid(void) { // 当前原始getpid不会失败，仍复用一致转换。
-    return result(airi_getpid()); // 使用可容纳完整内核PID的有符号类型。
-}
-void _exit(int code) { // 直接退出，不提供完整C标准exit或析构流程。
-    airi_exit((unsigned)code); // 原内核按低八位编码普通退出值。
-}
-
-_Static_assert(sizeof(struct iovec) == sizeof(struct airi_iovec), "iovec ABI size"); // 当前目标指针与size_t都是64位。
-_Static_assert(offsetof(struct iovec, iov_base) == offsetof(struct airi_iovec, address), "iovec base offset"); // 第一项按地址数字读取。
-_Static_assert(offsetof(struct iovec, iov_len) == offsetof(struct airi_iovec, bytes), "iovec length offset"); // 第二项为完整64位长度。
-ssize_t preadv(int fd, const struct iovec *vectors, int count, off_t offset) { // 只转换结果，不在用户库预读指针数组。
-    if (count < 0 || offset < 0) // 保留源码有符号参数语义。
-        return invalid(EINVAL); // 负数不转换成大正索引。
-    return result(airi_preadv((unsigned)fd, (const struct airi_iovec *)vectors, (unsigned)count, (uint64_t)offset)); // 布局由上面断言约束，所有描述复制在内核。
-}
-ssize_t pwritev(int fd, const struct iovec *vectors, int count, off_t offset) { // 多段写仍是一个文件层操作。
-    if (count < 0 || offset < 0) // 同一参数策略。
-        return invalid(EINVAL); // 没有文件副作用。
-    return result(airi_pwritev((unsigned)fd, (const struct airi_iovec *)vectors, (unsigned)count, (uint64_t)offset)); // 实际前缀数量交给调用者继续。
-}
 ```
 
 </details>
@@ -416,42 +345,18 @@ ssize_t pwritev(int fd, const struct iovec *vectors, int count, off_t offset) { 
 ```
 
 <details>
-<summary>labs/airios/posix-probe.c 的完整终点</summary>
+<summary>在原 libc 探针里加入三种定位</summary>
 
-<!-- write: labs/airios/posix-probe.c -->
+<!-- replace: labs/airios/posix-probe.c -->
+<!-- before -->
 ```c
-#include <airi_libc.h> // 原始进程控制暂与POSIX风格文件接口共存，原始调用不设置errno。
-#include <errno.h> // 错误变量是当前TLS的可修改左值。
-#include <fcntl.h> // open源码标志由用户库转换。
-#include <unistd.h> // 有符号字节数、显式偏移与标准文件调用名。
-int main(int argc, char **argv) { // 同一ELF另以libc-reset观察exec后的错误初值。
-    if (errno) // .tbss中的错误槽必须在main前初始化为0。
-        return 227; // 不能继承上一个映像的错误值。
-    if (argc == 1 && strlen(argv[0]) > 4 && argv[0][4] == '-') { // 孩子成功替换到libc-reset。
-        char byte; // 测试成功exec关闭之前的CLOEXEC表项。
-        if (read(STDIN_FILENO, &byte, 1) != -1 || errno != EBADF) // 默认错误为0已先核对，失败后才应变为9。
-            return 228; // 本会话复用的FD0不得遗留。
-        airi_puts("[LIBC_EXEC_RESET_OK] errno=zero cloexec=closed\n"); // 只在两项实际观察完成后报告。
-        _exit(0); // 标准名字调用用户库，仍由原内核退出当前身份。
-    }
-    unsigned char input[300], output[300]; // 请求故意超过当前256字节系统调用副本。
-    for (unsigned i = 0; i < sizeof(input); ++i) // 逐位置可辨识，不能只比较固定重复值。
-        input[i] = (unsigned char)(i * 7u + 3u); // 字节内容独立于错误返回和偏移。
-    int fd = open("/abi", O_RDWR | O_CREAT | O_TRUNC, (mode_t)0600); // 当前只使用mode的源码形状，RAM尚无权限模型。
-    if (fd < 0) // 必须先看返回值，不能只看errno。
-        return 229; // 明确资源或路径错误。
-    errno = EBUSY; // 先留一项旧错误，后续成功不应该靠清零来表示成功。
-    if (write(fd, input, sizeof(input)) != 256 || errno != EBUSY || write(fd, input + 256, 44) != 44) // 库只提交一次前缀，调用方明确消费剩余。
-        return 230; // 不接受偷偷写满并伪装返回300。
-    if (lseek(fd, 0, SEEK_SET) || read(fd, output, sizeof(output)) != 256 || read(fd, output + 256, 44) != 44 || memcmp(input, output, sizeof(input))) // 实际短读次数与内容都符合已写前缀。
-        return 231; // 不以返回值正确代替数据正确。
-    if (read(fd, output, 1) != 0 || errno != EBUSY) // EOF是成功0，旧errno仍无本次错误含义。
-        return 232; // 不能把旧EBUSY误判为EOF失败。
-    if (lseek(fd, 0, SEEK_SET) || pread(fd, output, 5, 10) != 5 || memcmp(output, input + 10, 5) || read(fd, output, 1) != 1 || output[0] != input[0]) // pread不移动共享位置。
-        return 233; // 后一次read应仍从offset0开始。
-    if (pwrite(fd, "XYZ", 3, 5) != 3 || read(fd, output, 1) != 1 || output[0] != input[1] || pread(fd, output, 3, 5) != 3 || memcmp(output, "XYZ", 3)) // pwrite同样保持位置且内容真实可见。
-        return 234; // 显式偏移不是先seek再write的别名。
-    if (read(fd, (void *)(uintptr_t)0xffff800000000000ull, 1) != -1 || errno != EFAULT || read(fd, output, 1) != 1 || output[0] != input[2] || errno != EFAULT) // 坏输出在消费偏移前拒绝，后一次成功保留旧错误。
+        return 235; // 不让包装破坏原内核错误原子性。
+    if (pread(fd, output, 1, -1) != -1 || errno != EINVAL || lseek(fd, 0, SEEK_CUR) != -1 || errno != ENOSYS) // 本地负参数和当前未实现操作明确区分。
+        return 236; // 不虚构完整POSIX定位。
+    if (close(fd) || close(fd) != -1 || errno != EBADF || open("/missing", O_RDONLY) != -1 || errno != ENOENT || open("/seed", O_ACCMODE) != -1 || errno != EINVAL) // 真实内核错误和库参数错误都转换为-1+正errno。
+```
+<!-- after -->
+```c
         return 235; // 不让包装破坏原内核错误原子性。
     if (pread(fd, output, 1, -1) != -1 || errno != EINVAL || lseek(fd, 0, SEEK_CUR) != 3 || lseek(fd, -1, SEEK_CUR) != 2) // 显式读偏移不能为负，当前位置的合法负差值却应成功。
         return 236; // 参数的意义不同，不能统一拒绝所有负数。
@@ -463,54 +368,6 @@ int main(int argc, char **argv) { // 同一ELF另以libc-reset观察exec后的�
         return 254; // 不在有符号加法或对最小整数取负中产生UB。
     airi_puts("[LIBC_SEEK_OK] set=1 cur=1 end=1 signed=checked hole=zero failure=unchanged\n"); // 新语义由guest实际核对。
     if (close(fd) || close(fd) != -1 || errno != EBADF || open("/missing", O_RDONLY) != -1 || errno != ENOENT || open("/seed", O_ACCMODE) != -1 || errno != EINVAL) // 真实内核错误和库参数错误都转换为-1+正errno。
-        return 237; // 成功结果不能被旧errno遮蔽。
-    fd = open("/seed", O_RDONLY); // 独立open从offset0开始。
-    if (fd < 0) // 先检查返回值，不读旧errno猜结果。
-        return 249; // 保留具体失败位置。
-    int alias = dup(fd); // 新表项共享打开对象及偏移。
-    if (alias < 0 || read(fd, output, 1) != 1 || output[0] != 'a' || read(alias, output, 1) != 1 || output[0] != 'b' || close(fd) || read(alias, output, 1) != 1 || output[0] != 'c' || close(alias)) // 关原FD不能破坏别名持有的对象。
-        return 250; // 标准包装不应复制偏移或重复关闭对象。
-    if (open("/seed", O_WRONLY) != -1 || errno != EACCES) // 只读初始节点仍由内核拒绝写模式。
-        return 251; // 包装不能因标志映射错误而提升权限。
-    int ends[2]; // 同一用户地址直接给内核验证，库不借局部输出副本。
-    if (pipe(ends) || write(ends[1], input, 100) != 64 || read(ends[0], output, 100) != 64 || memcmp(input, output, 64)) // 当前管道只有64字节，短操作要保持。
-        return 238; // 不把短流操作自动扩成循环等待。
-    if (close(ends[1]) || read(ends[0], output, 1) != 0 || close(ends[0])) // 最后写端关闭后才是EOF。
-        return 239; // 原FD引用和流结束语义仍在内核。
-    unsigned raw[2]; // 非阻塞模式尚无标准fcntl，明确借原始实验接口建立。
-    if (airi_pipe(raw, 1) || read((int)raw[0], output, 1) != -1 || errno != EAGAIN || close((int)raw[0]) || close((int)raw[1])) // 暂无字节是错误-1/EAGAIN，不是成功EOF0。
-        return 240; // 不混淆两个结果。
-    if (pipe((int *)(uintptr_t)0xffff800000000000ull) != -1 || errno != EFAULT) // 坏输出必须在创建FD前拒绝。
-        return 241; // 不能在用户库里先创建局部管道再因写坏指针而崩溃。
-    airi_puts("[LIBC_IO_OK] short=256 pipe=64 eof=zero offset=preserved bad_buffer=unchanged\n"); // 有界文件与错误路径都已实际运行。
-    errno = EBUSY; // fork应复制当前错误值，并在此后各自改变。
-    long child = airi_fork(); // 原始进程接口仍保留负错误，不自动改errno。
-    if (child < 0 || errno != EBUSY) // 父子都须先继承16。
-        return 242; // 不重新从模板初始化fork。
-    if (child) { // 父制造一个名称错误。
-        if (open("/missing", O_RDONLY) != -1 || errno != ENOENT) // 当前本地槽改为2。
-            return 243; // 另一进程错误不能混入。
-    } else if (read(-1, output, 1) != -1 || errno != EBADF) // 子将同一符号改为9。
-        return 244; // 完整有符号FD转换仍应得到正确错误。
-    int expected = child ? ENOENT : EBADF; // 两个真实身份的不同值。
-    uint64_t start = airi_ticks(); // 原始查询不会改errno。
-    do { // 普通用户纯计算，让PIT实际切换。
-        for (unsigned i = 0; i < 1000000; ++i) // errno定位函数在独立对象，不由本main内联成常量。
-            if (errno != expected) // 真实本地错误槽不能串到另一个进程。
-                return 245; // 任一次错误即结束。
-    } while (airi_ticks() - start < 20); // 二十个真实tick，非宿主注入。
-    if (!child) { // shell的输入已在进入libc时CLOEXEC，当前最低空FD是0。
-        if (open("/seed", O_RDONLY | O_CLOEXEC) != STDIN_FILENO || errno != EBADF) // 成功open也不会清旧错误。
-            return 246; // 后续reset可以准确观察此表项。
-        airi_exec("libc-reset"); // 错误槽来自新ELF模板0，PID仍不变。
-        return 247; // 成功不返回。
-    }
-    int status = 1; // 父按实际孩子身份取得新程序结果。
-    if (airi_waitpid(child, &status) != child || status || errno != ENOENT || getpid() != airi_getpid() || errno != ENOENT) // 原始wait与成功标准getpid均不清父错误。
-        return 248; // 控制路径不能覆盖本地错误环境。
-    airi_puts("[LIBC_ERRNO_OK] initial=0 fork=copied preempt=private success=preserved exec=reset\n"); // 全路径结束后才发布。
-    return 0; // shell持续服务，会话最终核对页/FD/堆恢复。
-}
 ```
 
 </details>
