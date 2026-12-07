@@ -278,6 +278,12 @@ parser=argparse.ArgumentParser()  # 主机参数解析器提供--host选项与�
 ```
 ### 从实验输出回到一次具体的读写
 
+如果学习目录已经在 x86-64 Linux 上，并且能找到 `cc`、`strace` 和 `timeout`，从根目录进入本章实验再运行。跟踪文件在实验目录的 `artifacts` 中。
+
+```sh
+( cd labs/linux/p5-epoll && sh run.sh )
+```
+
 如果学习目录在 macOS，从根目录运行统一入口。它默认选择个人 Linux 主机，也可显式加 `--host` 选择自己的目标。取回的记录位于学习目录的 `artifacts/linux-p5-epoll/`。若连接失败，先检查其中的 `connection.log` 和 `remote.json`，此时还没有进入远端的实验程序。
 
 ```sh

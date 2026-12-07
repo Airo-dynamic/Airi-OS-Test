@@ -54,7 +54,7 @@ static uint32_t active_type; // 当前在途操作只属于成功begin的调用�
 static uint64_t request_deadline; // 截止跨begin/poll调用保存，不能每次poll重置。
 ```
 
-把原 perform 整体替换成 begin、pending、poll 和新的同步 perform。先完整给出新边界，再保留旧 read/write/flush 的调用形式；下面的块一直到公开 read 包装以前。
+**先将原 `perform()` 从入口到设定截止时间的部分换成提交函数 `airi_block_begin()` 和查询函数 `airi_block_pending()`。** 启动演示读第 16383 扇区时，`begin(0, 16383, NULL)` 分配同一个静态请求，写入描述符，发布可用索引，然后返回 0。此时即便 QEMU 已经完成读，驱动也还没有消费完成环。`busy` 保持为真，第二次向同一位置提交会返回 `-16`。下面先改发布一半，等接着改完原函数剩余部分再构建。
 
 <!-- replace: kernel/drivers/virtio_block.c -->
 <!-- before -->
@@ -89,36 +89,6 @@ static int perform(uint32_t type, uint64_t sector, void *buffer) { // 单队列�
     airi_out16(io + 16, 0); // 通知队列0有请求。
 #endif // 故障分支仍有真实时间上限。
     uint64_t deadline = airi_timer_ticks() + 200; // 真实100Hz IRQ，最多约两秒等待。
-    while (used[1] == used_index) { // 设备先写数据/状态，最后发布used.idx。
-        if (airi_timer_ticks() >= deadline) { // 不是按忙循环次数估算时间。
-            int result = stop(-110); // -ETIMEDOUT，静态DMA区隔离且不再复用。
-            airi_irq_restore(flags); // 保留调用前的IF策略。
-            return result; // 上层得到具体错误。
-        }
-        __asm__ volatile("sti; hlt; cli" ::: "memory"); // 暂开IRQ等待PIT唤醒；CS0不会被用户调度器抢占。
-    }
-    __atomic_thread_fence(__ATOMIC_SEQ_CST); // 观察idx之后再读取设备完成内容。
-    unsigned next_index = used[1]; // 读取这次设备序号。
-    struct used_element completion = used_ring[used_index % queue_size]; // 同一槽的完整id与length。
-    if ((uint16_t)(next_index - used_index) != 1 || completion.id != 0 || completion.length < 1 || completion.length > (type == 0 ? 513u : 1u)) { // 单在途只能有一条本链完成，状态至少一字节。
-        int result = stop(-5); // 无法确认DMA生命周期就停止，不复用缓冲。
-        airi_irq_restore(flags); // 恢复原调用环境。
-        return result; // 坏完成不是成功。
-    }
-    if (request.status == 0 && type == 0 && completion.length != 513) { // 成功读必须写完512数据和一个状态字节。
-        int result = stop(-5); // 不把短设备完成当完整扇区。
-        airi_irq_restore(flags); // 恢复原IF。
-        return result; // 上层缓冲尚未写入。
-    }
-    ++used_index; // 本次已消费，不再重复处理同一个槽。
-    int result = request.status == 0 ? 0 : request.status == 2 ? -95 : -5; // 设备IOERR与UNSUPP都明确交回。
-    if (!result && type == 0) // 只有成功读才能把设备数据交给上层。
-        airi_memcpy(buffer, request.data, 512); // 复制结束后设备DMA缓冲才可供下次覆盖。
-    (void)airi_in8(io + 19); // 清可能遗留的legacy ISR状态，完成仍以used环判断。
-    busy = false; // 已确认完成，可以重用同一静态请求。
-    airi_irq_restore(flags); // 系统调用进入时IF0，普通内核演示进入时IF1。
-    return result; // 0表示设备完成，不自动代表应用事务持久化。
-}
 ```
 <!-- after -->
 ```c
@@ -161,6 +131,46 @@ int airi_block_begin(unsigned type, uint64_t sector, const void *write_data) { /
 bool airi_block_pending(void) { // 仅查询驱动所有权状态。
     return busy; // 设备可能已写used，未收集仍属于在途请求。
 }
+```
+
+**把旧的等待和收尾代码换成一次轮询。** `airi_block_poll(buffer)` 看到完成索引还没变时，先比较这次的固定截止，未超时便返回 1，把 CPU 还给调用者。看到完成时，根据 `active_type` 确认是读请求，检查完成环中确有一项且写入 513 字节，才把 512 字节的数据交给 `buffer`。驱动消费该条完成、清除 `busy` 后，下一次提交才能使用同一份 DMA 缓冲。
+
+<!-- replace: kernel/drivers/virtio_block.c -->
+<!-- before -->
+```c
+    while (used[1] == used_index) { // 设备先写数据/状态，最后发布used.idx。
+        if (airi_timer_ticks() >= deadline) { // 不是按忙循环次数估算时间。
+            int result = stop(-110); // -ETIMEDOUT，静态DMA区隔离且不再复用。
+            airi_irq_restore(flags); // 保留调用前的IF策略。
+            return result; // 上层得到具体错误。
+        }
+        __asm__ volatile("sti; hlt; cli" ::: "memory"); // 暂开IRQ等待PIT唤醒；CS0不会被用户调度器抢占。
+    }
+    __atomic_thread_fence(__ATOMIC_SEQ_CST); // 观察idx之后再读取设备完成内容。
+    unsigned next_index = used[1]; // 读取这次设备序号。
+    struct used_element completion = used_ring[used_index % queue_size]; // 同一槽的完整id与length。
+    if ((uint16_t)(next_index - used_index) != 1 || completion.id != 0 || completion.length < 1 || completion.length > (type == 0 ? 513u : 1u)) { // 单在途只能有一条本链完成，状态至少一字节。
+        int result = stop(-5); // 无法确认DMA生命周期就停止，不复用缓冲。
+        airi_irq_restore(flags); // 恢复原调用环境。
+        return result; // 坏完成不是成功。
+    }
+    if (request.status == 0 && type == 0 && completion.length != 513) { // 成功读必须写完512数据和一个状态字节。
+        int result = stop(-5); // 不把短设备完成当完整扇区。
+        airi_irq_restore(flags); // 恢复原IF。
+        return result; // 上层缓冲尚未写入。
+    }
+    ++used_index; // 本次已消费，不再重复处理同一个槽。
+    int result = request.status == 0 ? 0 : request.status == 2 ? -95 : -5; // 设备IOERR与UNSUPP都明确交回。
+    if (!result && type == 0) // 只有成功读才能把设备数据交给上层。
+        airi_memcpy(buffer, request.data, 512); // 复制结束后设备DMA缓冲才可供下次覆盖。
+    (void)airi_in8(io + 19); // 清可能遗留的legacy ISR状态，完成仍以used环判断。
+    busy = false; // 已确认完成，可以重用同一静态请求。
+    airi_irq_restore(flags); // 系统调用进入时IF0，普通内核演示进入时IF1。
+    return result; // 0表示设备完成，不自动代表应用事务持久化。
+}
+```
+<!-- after -->
+```c
 int airi_block_poll(void *buffer) { // 只检查一次，不hlt，不要求用户指针。
     if (!busy) // 没有本驱动接收的请求可收集。
         return -22; // -EINVAL，不能读上次残留status当新完成。
@@ -191,6 +201,20 @@ int airi_block_poll(void *buffer) { // 只检查一次，不hlt，不要求用�
     (void)airi_in8(io + 19); // 清可能遗留的legacy ISR状态，完成仍以used环判断。
     busy = false; // 已确认完成，可以重用同一静态请求。
     airi_irq_restore(flags); // 系统调用进入时IF0，普通内核演示进入时IF1。
+    return result; // 收集完成后才能重用静态DMA，0不是应用事务持久化。
+}
+```
+
+**在轮询函数末尾接回同步包装。** K27 的日志读写需要等当前扇区读写结束，再操作下一个扇区。它们仍调用 `airi_block_read()` 等公开函数，由新的 `perform()` 进入 `begin()` 和 `poll()`。如果提交直接得到 `-16`，这次调用还没有自己的请求，于是原样返回错误，保留原先那条请求的完成位置。若提交成功而轮询返回 1，才临时开启中断，等时钟唤醒后再收集。
+
+<!-- replace: kernel/drivers/virtio_block.c -->
+<!-- before -->
+```c
+    return result; // 收集完成后才能重用静态DMA，0不是应用事务持久化。
+}
+```
+<!-- after -->
+```c
     return result; // 收集完成后才能重用静态DMA，0不是应用事务持久化。
 }
 static int perform(unsigned type, uint64_t sector, void *buffer) { // 原同步接口组合begin与poll，语义保持。

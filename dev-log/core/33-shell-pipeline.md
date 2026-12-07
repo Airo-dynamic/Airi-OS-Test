@@ -1,8 +1,8 @@
 # K33 · 用户shell启动程序，沿一页数据走完文件与异步设备路径
 
-前面一直由 ring0 的 monitor 接收 run NAME，再替用户启动程序。现在把选择与启动也交给用户程序：monitor 只启动 sh，之后由 sh 接受 demo、fork 孩子并 exec，父 shell 等孩子结束再显示提示符。从 K32 继续；Linux L05–L07分别解释线程等待、epoll就绪和io_uring完成，guest构建不要求Linux主机在线。图形支线仍可暂停。本节将已建立的进程、文件和完成路径接到用户输入。
+K32 在 `airi>` 后输入 `run async`，内核监控台接收完整命令，再启动用户程序。现在先在同一个提示符输入 `run sh`。屏幕出现 `sh>` 以后，输入的下一行 `demo` 由用户 shell 读取。它创建孩子、把孩子换成 `demo` 映像，留在原进程里等待退出码。等孩子读回自己的数据，父 shell 打印 `name=demo code=0` 并重新给出提示符。输入 `exit` 后才回到内核提示符 `airi>`。
 
-前面的内核monitor运行在ring0，直接调用launch；现在的sh运行在ring3，只能调用自有libc和int80。它没有权限读UART端口、内核进程表或块队列。用户shell与桌面Terminal的窗口控件是不同对象，当前不会为窗口增加一个隐藏用户TTY。
+用户 shell 不能直接读取 UART 端口，启动时内核把串口输入交给它的文件描述符 0。下面先建立这条输入通路，再从一次 `demo` 跟到孩子的内存页、RAM 文件和第 257 号扇区，最后看父 shell 如何收到退出结果。Linux L05–L07 各自观察过线程等待、就绪和完成，本章使用 K32 已有的 AiriOS 运行环境。
 
 <a id="shell-stdin"></a>
 ## UART输入只交给一个所有者
@@ -352,7 +352,7 @@ long airi_programs(char *names, size_t capacity) { // 完整目录复制到用�
 }
 ```
 
-**新建用户shell。** 从数字输出、执行孩子到行输入按顺序敲入完整代码。
+**新建 `labs/airios/sh.c`，先写执行孩子和报告状态。** 当 `execute("demo")` 调用 `airi_fork()`，父亲拿到孩子的 PID，孩子拿到 0。只有孩子调用 `airi_exec()`，父亲保留自己的输入行和 FD0，并等这个 PID。若名称不存在，孩子从 `exec()` 收到 `-2`，打印原因并返回 127，父亲仍能根据原来的字符串报告是哪条命令失败。
 
 <!-- write: labs/airios/sh.c -->
 ```c
@@ -379,6 +379,12 @@ static void execute(const char *name) { // 一条无参数程序名对应一个�
     airi_puts("[SHELL_COMMAND_DONE] name="); airi_puts(name); // 名称是父自己的行缓冲，孩子exec不影响它。
     airi_puts(" code="); number(status); airi_puts("\n"); // 这是孩子真实退出结果。
 }
+```
+
+**追加用户入口和行编辑。** 先验证过小的目录输出不会改动 `guard`，再开始从 FD0 每次读一字节。例如收到 `hellx`、Delete、`o`、CR 和 LF 时，字节 127 把 `used` 减一，`o` 覆盖先前的 `x`，CR 结束提交，紧跟的 LF 在下次读取时被跳过。行数组保留一个字节给结尾的 NUL，超出的字节仍被消费到换行，并由后面的命令分派整行丢弃。
+
+<!-- append: labs/airios/sh.c -->
+```c
 int main(void) { // 内核监控台run sh后从此用户入口继续。
     char guard[1]={'Q'}; // 小容量失败不能覆盖用户哨兵。
     if (airi_programs(guard,1)!=-28 || guard[0]!='Q' || airi_programs((char *)0,256)!=-14 || airi_read(0,guard,0)!=0 || airi_read(0,(void *)0,1)!=-14) // 目录与UART输出先完整验证，空读不阻塞。
@@ -401,6 +407,12 @@ int main(void) { // 内核监控台run sh后从此用户入口继续。
             if (used+1<sizeof line && !overflow) { line[used++]=c; airi_write(1,&c,1); } // 始终保留NUL位置。
             else overflow=1; // 后续字节一直消费到换行，不能执行被截短的前缀。
         }
+```
+
+**追加命令分派，结束 shell。** 结束符补入后，这一行才可以交给 `equal()` 或 `execute()`。`programs` 直接调用内核目录查询，`exit` 从用户入口返回，其他已完整输入的程序名走前面的创建与替换路径。输入 `sh` 时提示缺少独立终端，避免多一个 shell 来读同一个 UART。
+
+<!-- append: labs/airios/sh.c -->
+```c
         line[used]=0; // 所有strlen与exec都有终止界限。
         if (overflow) { airi_puts("line too long; discarded\n"); continue; } // 放弃整条过长输入。
         if (!used) continue; // 空行只重画提示符。
@@ -864,13 +876,13 @@ $(OUT)/labs/airios/images.o: CPPFLAGS += -DAIRI_SHELL_ELF='"$(OUT)/user/sh.elf"'
 ```
 
 <a id="shell-verification"></a>
-## 用UART输入与真实限速完成作者演示
+## 从串口运行 demo，确认孩子结束后父 shell 仍可读入
 
 这条“贯通路径”不是 shell 的管线语法；证据要同时落到用户输入、孩子身份、设备操作和父 shell 恢复。shell_test 先暂停 QEMU，连接UART后继续，等待P5完整就绪，再发送run sh。进入用户提示符后才对airi-disk设置1 IOPS，demo的USER_ALLOC给出真实PID；脚本要求OTHER_PROGRESS位于此PID一次CQ登记与result0唤醒之间，同时存在设备start/complete和PIPELINE_USER_OK。只有VM仍在运行或只有SUBMIT日志均不能通过。
 
 随后撤掉限速，运行storage、recover、files，故意运行missing和broken，再运行hello证明失败后仍可继续。programs查询验证真实目录；80字符行必须整行丢弃，退格改正后的hellx加Delete再o和CRLF应运行hello。exit后等待内核monitor真正收拢会话，再echo确认UART仍工作。每次等待35秒，失败也保留串口日志，finally回收本测试QEMU；测试只重置自己8MiB盘，不碰交互目录。
 
-**新建真实shell检查。** 不注入内核状态，不用宿主程序输出冒充ring3执行。
+**新建 `scripts/shell_test.py`，先建立本次运行的机器和输入端点。** 脚本另建 `artifacts/shell-normal`，在 QEMU 暂停时连接 UART。此后从串口发出的字符会和手动输入经过同一条设备读路径；QMP 端点只负责继续虚拟 CPU 和设置设备限速。
 
 <!-- write: scripts/shell_test.py -->
 ```python
@@ -905,6 +917,12 @@ def check_shell(): # 默认串口主线，不读取frontend或字体。
                     time.sleep(.05) # 给QEMU建立端点的机会。
                 wire=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM); wire.connect(str(uart)); wire.setblocking(False) # 接收端在CPU之前准备好。
                 qmp_execute(qmp,'cont') # 真实继续CPU。
+```
+
+**在同一 `try` 中追加串口读取、按范围等待和第一次命令。** `wait()` 只在本次命令以后的完整行上比较标记。等到启动提示再发 `run sh`，看见用户提示符之后以 1 IOPS 限速，再发 `demo`。分配内存的 `[USER_ALLOC]` 提供孩子实际使用的 PID，用它配对 CQ 的登记与唤醒，并确认两者之间出现另一进程的运行输出。
+
+<!-- append: scripts/shell_test.py -->
+```python
                 def output(): # 即使失败也保留已到达的日志。
                     while True: # 取到本轮暂时没有更多字节。
                         try: chunk=wire.recv(4096) # 流不保证一行一次到齐。
@@ -935,6 +953,12 @@ def check_shell(): # 默认串口主线，不读取frontend或字体。
                     wake=tail.find('[WAIT_WAKE] pid='+pid+' result=0\r\n',registered.end()) # 同PID真实结果交付。
                     blocked|=registered.start()<progress<wake # 不固定猜用户PID或时序。
                 assert blocked and 'phase=start' in tail and 'phase=complete' in tail # 实际设备请求和完成均可见。
+```
+
+**追加失败恢复和交还终端。** 先恢复正常磁盘速率，再逐条输入已有程序名，等每个孩子退出才发下一个。坏名字和损坏 ELF 各经过一次实际失败，之后的 `hello` 应正常启动。八十字符行要完整丢弃，退格修正过的 `hello` 仍要执行。等到 `exit` 使内核监控台返回，再发 `echo after-shell`，确认后续字符能由原监控台接管。
+
+<!-- append: scripts/shell_test.py -->
+```python
                 qmp_execute(qmp,'block_set_io_throttle',dict(limits,iops=0)) # 后续同步日志不继承慢设备测试预算。
                 for request,marker in [('storage','[STORAGE_USER_OK]'),('recover','[RECOVERY_USER_OK]'),('files','[FILES_USER_OK]'),('missing','exec failed: -2'),('broken','exec failed: -8'),('hello','[ELF_USER_OK]')]: # 正常、坏名字、坏ELF后仍可运行。
                     offset=len(text); wire.sendall((request+'\n').encode()); text=wait('[SHELL_COMMAND_DONE] name='+request+' ',offset) # 完整孩子退出才开始下一条。
@@ -1046,6 +1070,6 @@ from console_test import check_console  # 复用真实键盘和UART输入验证�
 
 依次输入run sh、programs、demo、storage、recover、missing、hello、exit，再在内核提示符输入echo after-shell。demo应有USER_ALLOC、IO_TRACE、PIPELINE_CONTINUE和PIPELINE_USER_OK，shell按真实退出码给出code=0。普通未限速设备的等待/切换数量允许变化，不要求人为制造每次阻塞。
 
-2026-10-16 的既有运行中，作者实际观察到了父CQ等待区间内的另一个用户进展，设备与RAM文件512字节读回正确，失败exec后可继续，shell退出后monitor仍可输入。完整回归与独立重建结果绑定在.codex/teaching/validation/K33.json，详细串口在artifacts/shell-normal/serial.log。Linux P6 的固定负载对照在 L08，不把guest成功代替Linux运行。
+在本机完整运行中，`artifacts/shell-normal/serial.log` 中的 `[PIPELINE_USER_OK]` 来自孩子读回并对比 512 字节之后。随后父进程报告 `[SHELL_COMMAND_DONE] name=demo code=0`。未知程序和损坏映像各给出退出码 127，下一次 `hello` 仍能结束为 0。若 `demo` 未成功，先在它的执行区间查看 `[EXEC_COMMIT]`，再沿 `[USER_ALLOC]` 的 PID 追踪 `[IO_TRACE]`、CQ 返回值和用户退出码；缺少提示符时，注意区分还在用户会话和已经回到内核的情况。
 
-现在主线已连接启动、用户程序、分配、文件、等待、设备完成和继续运行。后续可独立选择图形TTY、WebUI宿主网关、设备中断完成或开发板；当前没有网络栈、POSIX shell、多核或通用桌面进程服务。
+L08 接着让 Linux 上的同一个客户分别面对三种服务器，比较它们在一次读写中的等待位置。AiriOS 主线则在 K34 继续处理一个新问题：父进程已经退出，仍在运行的子进程最终由谁回收。

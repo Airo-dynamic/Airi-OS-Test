@@ -1,6 +1,8 @@
 # K32 · 用户请求离开调用栈之后，谁把完成交回来
 
-K31 的 cookie30 已走完软件 SQ、设备与 CQ，但提交者还是可信内核代码。现在让 ring3 程序做同样的写入：系统调用要复制描述并检查资源归属，CQ 暂空时还要保留那一次 next 调用，让另一个用户取得 CPU。随后在请求已开始或完成时退出、exec，确认旧资源不会交给新轮次。最后以QEMU真实限速证明一次CQ阻塞期间另一个任务取得CPU，而不要求快设备也人为等待。
+K31 的内核用 cookie 30 向 256 号扇区写入 512 字节，等设备完成后，从完成队列收回这个编号及结果。本章在串口输入 `run async`，把写入交给一个用户进程。它提交这项写入后，还能接着提交同步和读取。等到它打算收取第一张完成记录时，设备可能还没有结束。用户程序这时调用一次 `airi_io_next(&completion, 1)`，到原来的调用位置继续时，会拿到一条已经填好的结果。
+
+这个等待承接 K29 的管道读取，只是现在使请求继续的事件来自块设备。内核保留父亲的输出位置和现场，让另一个用户进程可以取得 CPU。最后还要处理一种变化：设备结束时，原进程可能已经退出或换了映像。程序为这些情况各发出一次读请求，并在下一轮放入可辨认的字节，检查旧完成不会覆盖它们。普通设备上观察到的先后顺序可能不同，后面的主机脚本会另外限速，让一次等待及其间的用户执行都出现在串口日志中。
 
 <a id="async-user-abi"></a>
 ## 用户有两类对象，寿命不同
@@ -301,7 +303,7 @@ bool airi_aio_quiescent(const struct airi_aio_engine *e) { // 关闭会话后验
 }
 ```
 
-**更新主机模型。** 模型可不安装观察器，仍实际验证退役状态和晚完成的新对象内容。
+**按以下各段重写主机模型 `tests/unit/async_test.c`。** 先恢复 K31 的后端。把设备固定为前两次轮询返回 1，便能在测试代码中明确知道撤销发生在请求开始之后、设备结束之前。该模型通过引擎状态检查设备借用，观察回调可以留空。
 
 <!-- write: tests/unit/async_test.c -->
 ```c
@@ -348,6 +350,12 @@ static void drain(void) { // 模型有固定两次pending，服务预算必须�
     }
     assert(!device.pending); // 没有owner也要结束后端借用。
 }
+```
+
+**追加原有提交和收取路线。** owner 1 将四次请求交给引擎，owner 2 尝试提交第五次。设备收完有效请求以后，owner 1 自己仍需要收取四张完成才可继续提交。此时调用 `airi_aio_buffer_get()` 才能得到已读入 `reader` 的 512 字节。接下来让同一读取在模型设备上失败一次，重查缓冲仍保留上次成功的字节。
+
+<!-- append: tests/unit/async_test.c -->
+```c
 int main(void) { // host只验证明确模型，真设备由独立guest演示。
     struct airi_aio_backend backend = {&device, begin, poll, NULL}; // 绑定延后完成模型。
     assert(!airi_aio_init(&engine, &backend, 100, 16)); // 固定可访问模型扇区。
@@ -385,6 +393,12 @@ int main(void) { // host只验证明确模型，真设备由独立guest演示。
     }
     assert(seen == 15 && airi_aio_pop(&engine, 1, &completion) == -11); // 无重复、无漏项、空CQ明确返回。
     assert(!airi_aio_buffer_get(&engine, 1, reader, output, 512) && !airi_memcmp(pattern, output, 512)); // 收集后才可读回内容。
+```
+
+**追加设备报错和旧轮次结束，闭合测试入口。** 此处的重点是同一个 owner 1 换轮次后，旧请求的 `retired_active` 先为 1，新轮次的 `active` 为 0。模型设备结束后，前者也变成 0；新缓冲仍含 `new`，并且没有一张旧的完成混进新队列。最终 `airi_aio_quiescent()` 再核对所有 owner、缓冲和请求都已回到未占用状态。
+
+<!-- append: tests/unit/async_test.c -->
+```c
     device.next_error = -5; // 另一条请求被设备接收，但最终报错。
     assert(!airi_aio_submit(&engine, 1, AIRI_IO_READ, reader, 100, 20)); // cookie收集后允许复用。
     drain(); // 真实模型延后路径后才有错误结果。
@@ -1181,7 +1195,7 @@ async先申请四个注册对象并验证第五个−28，再释放spare验证�
 
 最后根进程提交读和FLUSH却不收集即退出；内核根据当时阶段cancel或drop，再排空并核对池。既有默认实测中观察到退出孩子和exec孩子都曾active=1，随后出现各自旧epoch的drop；这不是所有机器每次都必须重复的时间保证。
 
-**新建 `labs/airios/async.c`。** 先strlen再比较async-reset，避免对短argv固定读更长字面量而跨出用户栈页。
+**新建 `labs/airios/async.c`，先写提交和等待设备开始的两个辅助函数。** `submit()` 把扇区和 cookie 放在用户栈上的 16 字节结构里，仅在调用 27 期间借给内核。`await_started()` 供稍后即将退出或者替换映像的孩子使用。反复查询时它会调用 `airi_yield()` 让出 CPU，直到引擎已经开始处理这条记录，或已经有一条完成。
 
 <!-- write: labs/airios/async.c -->
 ```c
@@ -1203,6 +1217,12 @@ static int await_started(void) { // 生命周期演示尽量在真实ACTIVE或�
     } while (airi_ticks() < deadline); // 截止按真实tick。
     return 0; // 源码或设备无法推进，不能假装成功。
 }
+```
+
+**追加 `after_exec()`。** 同一个 ELF 也会以 `async-reset` 的名字进入。父进程认识的 PID 没变，内核已为这次新映像开启新一轮注册。刚进入程序时，提交数、缓冲数和待收取的完成应当都为 0。给新缓冲写入 `new-image` 后，再等同 PID 旧轮次的在途计数 `retired_active` 降到 0，最后读取新缓冲，确认旧完成已经交还设备且这里的九个字节仍相同。
+
+<!-- append: labs/airios/async.c -->
+```c
 static int after_exec(void) { // 同一PID的新映像，不继承注册buffer或旧CQ。
     struct airi_io_state state; // 包含本PID旧epoch尚在收集的ACTIVE计数。
     struct airi_io_completion completion; // CQ只属于新epoch。
@@ -1225,6 +1245,12 @@ static int after_exec(void) { // 同一PID的新映像，不继承注册buffer�
     airi_puts("[ASYNC_EXEC_RESET_OK] old_epoch=retired new_buffer=unchanged cq=empty\n"); // 是否实际DROP由内核轨迹另记。
     return 0; // 仍以父等待的同一PID结束。
 }
+```
+
+**追加 `main()` 的入口和第一个孩子。** 先量出 `argv[0]` 的长度，再按实际长度比较程序名。当串口执行的是 `run async`，下面会申请四个注册缓冲，再释放多申请的 `spare`。父亲把模式写进 `writer`，之后产生的孩子虽然在自己的栈上拿到同一个句柄整数，拿它读却必须得到 `-9`。这个孩子随后在时钟驱动的时间窗内实际运行，留下开始和继续执行的两处输出。
+
+<!-- append: labs/airios/async.c -->
+```c
 int main(int argc, char **argv) { // 正常工作负载与exec目标共用ELF，明确按名字分支。
     if (argc != 1) // 当前自有启动参数固定。
         return 120; // 不读取不存在参数。
@@ -1261,6 +1287,12 @@ int main(int argc, char **argv) { // 正常工作负载与exec目标共用ELF，
         }
         return 0; // 父之后wait回收。
     }
+```
+
+**父亲继续提交四项，再按 cookie 收取。** 写入的 cookie 是 30，FLUSH 是 10，读回是 20，要求读正式日志区的请求是 40。四项均接收后，另一次提交会得到 `-11`，因为四份完成位置已经被预留。接收次数、函数 `airi_io_next()` 返回值及记录内部的 `result` 各有用途。下面在收取到 cookie 30 时记住写结果，遇到 cookie 40 则确认它以 `-22` 完成而未访问那个扇区。
+
+<!-- append: labs/airios/async.c -->
+```c
     if (submit(AIRI_IO_WRITE, (uint64_t)writer, 256, 30) || submit(AIRI_IO_FLUSH, 0, 0, 10) || submit(AIRI_IO_READ, (uint64_t)reader, 256, 20) || submit(AIRI_IO_READ, (uint64_t)error_buffer, 16, 40)) // 接受四条，最后一条由CQ报告范围错误。
         return 127; // 提交成功不当作I/O成功。
     if (submit(AIRI_IO_FLUSH, 0, 0, 50) != -11 || airi_io_free((uint64_t)writer) != -16 || airi_io_put((uint64_t)writer, pattern, 1) != -16 || airi_io_get((uint64_t)reader, output, 1) != -16) // 未收集CQ就仍占信用和BUSY。
@@ -1287,6 +1319,12 @@ int main(int argc, char **argv) { // 正常工作负载与exec目标共用ELF，
     }
     if (seen != 15 || airi_io_next(&completion, 0) != -11) // 无丢失也无额外结果。
         return 132; // 空CQ错误与I/O错误分别处理。
+```
+
+**按设备返回值验证字节并归还注册缓冲。** 正常写返回 512，下一次读出的 512 字节必须和 `pattern` 相同。若写结果为只读错误 `-30`，还能核对读取和同步。若设备已隔离，三个有效操作的完成值都是 `-5`，随后程序打印不可用状态并结束这一次调用。完成全部收取后，三份注册缓冲都可以释放。
+
+<!-- append: labs/airios/async.c -->
+```c
     if (write_result == 512) { // 正常可写设备必须实际读回模式并完成同步。
         if (read_result != 512 || flush_result || airi_io_get((uint64_t)reader, output, 512) || memcmp(output, pattern, 512)) // 不只核对完成数量。
             return 133; // 设备内容必须相符。
@@ -1304,6 +1342,12 @@ int main(int argc, char **argv) { // 正常工作负载与exec目标共用ELF，
         airi_puts(write_result == -30 ? "[ASYNC_READONLY_OK] write=-30 read=512 cq=collected\n" : "[ASYNC_UNAVAILABLE_OK] valid_io=-5 cq=collected\n"); // 不冒充正常写读生命周期演示。
         return 0; // 内核与串口继续可用。
     }
+```
+
+**继续验证退出、替换映像和最后的清理。** 只有正常可写路线到达这里。先让孩子开始读 cookie 70 后退出。父亲等到子进程退出，只说明它交回了进程状态。再提交 cookie 80 的 FLUSH 并等它完成，由于设备只有一个在途位置，这次 FLUSH 开始前，先前的读取一定已由内核收取。等到这时读取 `parent-new`，才能判断旧完成有没有写到父亲的新缓冲。下一位孩子用 cookie 90 开始读取后执行 `async-reset`，回到前面写的 `after_exec()`。根进程最后留下 100 和 101 两次请求，退出后由内核按各请求所处状态取消或收取。
+
+<!-- append: labs/airios/async.c -->
+```c
     child = airi_fork(); // 接下来验证退出时仍有已接受请求。
     if (child < 0) // 不忽略容量失败。
         return 144; // 根进程退出仍由内核清理。
@@ -2051,8 +2095,6 @@ READY 的完整字段匹配认识 P5。
 ./airios run # 输入run async，再查看IO_TRACE、WAIT与最终资源回收。
 ```
 
-2026-10-16 的既有完整回归通过，第三会话实际接受1 IOPS并观察到另一用户在CQ登记与唤醒之间进展。正常ASYNC_USER_DEMO_OK的blocked/woken/switches来自该次实际运行；快路径可变化，pools=reclaimed在launch真正drain和quiescent之后才打印。只读与隔离配置分别出现ASYNC_READONLY_OK、ASYNC_UNAVAILABLE_OK。
+在 `artifacts/storage-restart-normal/async.log` 找到串口命令之后的 `[FORK]`。一次限速运行中，父亲用 PID 29 提交四条，孩子是 PID 30。父亲第一次从完成队列取回了 cookie 30 的写结果 512，再次出现 `[WAIT_REGISTER] pid=29 operation=cq`。这一次登记后，孩子在串口打印 `[ASYNC_OTHER_PROGRESS] cpu=continued`，随后设备完成 cookie 10 的 FLUSH，内核才打印下一条 `[WAIT_WAKE] pid=29 result=0`。唤醒的结果 0 表示成功交给用户一条完成，这张记录内部的 0 则是 FLUSH 本身的执行结果。
 
-这条路径已经是用户库→系统调用→SQ→等待与切换→真实设备→CQ→同一次用户调用继续。它仍使用固定缓冲副本、四项软件队列和单硬件在途，不提供完整Linux ABI、并行性能承诺或TCP/IP。接着通过Linux线程、epoll与liburing实验对照更完整的接口，最后用用户shell把已有程序串成可交互演示。
-
-QMP参数依据为[QEMU官方块限速接口](https://www.qemu.org/docs/master/interop/qemu-qmp-ref.html#command-block_set_io_throttle)，实际接受结果和限制以该次证据为准。
+若没有等到 `[AIRI_P5_READY]`，从启动输出查初始化；若命令已经发出，按实际父 PID 查 `operation=cq`，再追同一个 cookie 的 `submit`、`start` 和 `complete`。设备只读和隔离时，用户程序分别给出 `[ASYNC_READONLY_OK]` 和 `[ASYNC_UNAVAILABLE_OK]`。根进程退出后还要等启动服务收拢余下设备请求，内核确认全部池清空才打印 `pools=reclaimed`。下一段 Linux 实验会分别观察线程通知、连接就绪和一条提交的完成。

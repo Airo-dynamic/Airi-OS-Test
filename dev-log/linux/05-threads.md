@@ -1,6 +1,8 @@
 # L05 · 条件变量等谁改变谓词，futex怎样避免睡过一次发布
 
-从K32和L04继续。AiriOS用单CPU、不抢占内核和持久条件登记等待；Linux工作线程却可以同时运行，不能把“检查完再等”拆成不受保护的两步。本节先写容量二的任务队列，让两个pthread消费者处理二十个任务，再单独用一个四字节原子词连接用户发布和Linux futex等待。
+K32 的父进程在完成队列为空时停住，块设备有结果后，内核让同一次系统调用继续。现在在 Linux 上写一个更小的生产者与消费者程序。主线程按顺序交出整数 1 至 20，两个工作线程从只有两个位置的队列取数并求和。启动时一名工作线程可能先发现队列是空的。等它准备睡下时，生产者也可能已经放入第一个数。如何让线程在等待和交出互斥锁的交接处看到这次变化？
+
+先用 `pthread_cond_wait()` 配合队列的互斥锁完成这次交接，再单独看一个四字节值从 0 变成 1 时，Linux 的 futex 如何决定是否让调用它的线程睡下。直接运行实验，最后从线程输出和系统调用日志各找一次等待。
 
 <a id="threads-queue-predicate"></a>
 ## 条件变量不保存任务，任务和关闭状态在队列里
@@ -361,13 +363,15 @@ print(f'Remote evidence downloaded: {dest}')  # 显示本轮证据可查看位�
 ```
 
 
+在 x86-64 Linux 的学习目录运行下面这条命令。脚本从实验目录编译，结果写在该目录的 `artifacts`。
+
 ```sh
-./airios linux-lab --phase p5-threads # 在个人Linux主机编译、运行并取回线程与futex观察。
+( cd labs/linux/p5-threads && sh run.sh )
 ```
 
-2026-10-16 的既有 SSH 连接实际返回 255，Linux编译、线程执行、内核TID与strace均未验证。Mac只编译环境拒绝分支，运行返回77；Shell语法通过。连接失败见artifacts/linux-p5-threads/connection.log，remote.json明确verified=false。
+本机运行时两个 `[WORKER]` 的 PID 相同，TID 分别为 3158351 和 3158352。队列完成二十项，和为 210。该轮生产者等了十五次，两个消费者都没有进入队列为空的等待，次数随调度变化。第二部分打印 `[FUTEX_OK] value=42 wait_calls=1 actually_woken=1`。这里的 42 是消费者读到的数据，等待的原子词是同一行 `word=` 后的地址。用该地址定位调用日志里实验自己发出的 `FUTEX_WAIT_PRIVATE` 和 `FUTEX_WAKE_PRIVATE`，能和库在其他地址上的等待分开。
 
-连接可用时，QUEUE_OK应有tasks=20、sum=210，等待次数按真实调度记录；FUTEX_OK应读value=42，实际等待/唤醒数允许变化。可以在Linux GDB中break consume、run，再用info threads和thread apply all bt观察哪个线程在队列等待，哪个在主流程；既有记录没有实际 GDB 停点证据。
+从另一台开发机发到配置好的个人 Linux 主机时，执行 `./airios linux-lab --phase p5-threads`。若尚未连接，远端的编译和运行都没有开始，从本地 `artifacts/linux-p5-threads/connection.log` 查看原因。本次实测直接运行脚本。
 
 回到BOSS线程池时，先找队列容量、关闭谓词和通知点，再判断等的是pthread内核线程还是运行时任务。bthread由运行时把任务调度到承载线程，任务数量不等于这里的TID数量；具体阻塞边界要看使用的是哪种bthread接口。AiriOS当前没有实现futex、pthread或多核，本实验补足Linux路径，不能用其输出冒充自制内核能力。
 

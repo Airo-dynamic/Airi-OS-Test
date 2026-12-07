@@ -1,11 +1,15 @@
 # K28 · 管道先把有限容量、背压和关闭说清楚
 
-从L04和K27继续，不需要图形。文件可以按偏移反复读写，管道则把一次写入的字节交给另一端，读过的字节被消费，不能seek回去。本节先实现四个64字节FIFO，提供显式非阻塞read/write和当前就绪查询；下一节再把暂时不能完成的请求转成真正等待，避免同时引入数据结构和调度两套状态。
+L04 为了等到一次信号，保留了空管道的写端，让 Linux 的读端停在 `read()`。现在在 K27 的 AiriOS 里加入同样有读端和写端的对象。运行 `run pipes` 时，程序先建一条空管道并从读端请求一个字节。写端还开着，所以这次读只返回 `-11`，表示当前没有数据。程序接着向写端交出从 0 到 99 的 100 个字节，内核先接收能放进缓冲区的 64 个。读出前十个字节后，再写十个，新的字节排在还没读走的 54 个后面。
+
+文件可以用偏移找回之前读过的内容，管道里的字节则会在读出后让出位置。复用 K24 的文件描述符入口以后，程序仍通过 `read()` 和 `write()` 传字节，只是每个端点引用同一份有限缓冲。本章先用非阻塞调用观察这份缓冲和两端的关闭，下一章再让等待读取的进程在内核里暂停，留出 CPU 给写入者。
 
 <a id="pipe-endpoint-owner"></a>
 ## 环里有多少字节，端点还由谁持有
 
-现在把父子之间的 child 五字节当作一股只能向前消费的数据。环要记住尚未读的范围，也要知道将来是否还可能有人写：空并不足以决定 EOF。memory_pipe 保存 64 字节数组、head、size、readers、writers。head是下一个读位置，size是未读数量，写位置为(head+size)%64；每次按实际完成数推进，不用零字节当“空”标记，因此任何字节值都能传输。读和写各有一个打开对象，两个对象引用同一环。
+内核为这条管道分配一个 `struct memory_pipe`，里面有 64 字节数组、下次读取的位置 `head` 和未读字节数 `size`。初次写满时，`head=0`、`size=64`。读走十字节后，`head=10`、`size=54`，所以下一个可写位置 `(head + size) % 64` 回到 0。再次读取时先走数组位置 10 至 63，再从 0 走到 9。数组里的值 0 可以是实际数据，数组用了多少位置只由 `size` 决定。
+
+这份对象还记录读端 `readers` 和写端 `writers` 各剩几个打开对象。空管道的 `size` 为 0，若仍有写端，读者之后还有机会收数据。要判断能否返回读到末尾的 0，还要看 `writers` 是否也为 0。
 
 有了字节环，还不能按某一次 close 就决定没有写者；fork 后父子可能持有同一个端点。FD 仍按 K24 引用打开对象。dup/fork只加打开对象references，不直接加环的readers/writers。最后一个表项引用消失时才关闭该端点对象，再减相应端点数；两端都结束才把缓冲清零复用。因此父亲关闭写FD时，若孩子还持同一个写对象，读者不能提前EOF。exit和成功exec的既有关闭规则会沿同一引用路径更新端点。
 
@@ -461,7 +465,7 @@ long airi_ready(unsigned fd); // 管道当前条件查询，不是Linux epoll AB
 #endif // 结束包含保护。
 ```
 
-**更新用户包装。** 编号和三个参数约定仍为自己的int80 ABI。
+**分四段重写用户包装 `labs/airios/libc/syscall.c`。** 前三段恢复 K27 已经用过的进程、文件和日志调用，末段增加本章的两个入口。先写 `call3()` 和进程调用。用户程序通过 `int $0x80` 交出寄存器，内核根据 RAX 里的调用号选择实现，再把结果放回 RAX。
 
 <!-- write: labs/airios/libc/syscall.c -->
 ```c
@@ -503,6 +507,12 @@ void airi_yield(void) { // 可主动让出，但抢占工作负载不使用它�
 long airi_exec(const char *name) { // 成功进入新_start，只有失败才返回这条旧调用链。
     return call3(7, (uintptr_t)name, 0, 0); // 当前只传程序名，argv由内核建立单项。
 }
+```
+
+**追加文件调用。** `airi_read()` 和 `airi_write()` 仍交出 FD、缓冲区、字节数。FD 若指向管道端点，这次读取由管道消耗实际交出的字节。带显式偏移的 `airi_pread()` 和 `airi_pwrite()` 仍使用四参数包装，文件层看到目标是管道时会拒绝定位。
+
+<!-- append: labs/airios/libc/syscall.c -->
+```c
 
 static long call4(long number, uint64_t first, uint64_t second, uint64_t third, uint64_t fourth) { // 前三参数与call3相同，显式偏移需要第四槽。
     register uint64_t r10 __asm__("r10") = fourth; // C寄存器变量固定到自有ABI的R10。
@@ -530,6 +540,12 @@ long airi_pread(unsigned fd, void *buffer, size_t bytes, uint64_t offset) { // �
 long airi_pwrite(unsigned fd, const void *buffer, size_t bytes, uint64_t offset) { // 与pread使用同一第四参数约定。
     return call4(16, fd, (uintptr_t)buffer, bytes, offset); // 写也可能短于请求。
 }
+```
+
+**追加上一章的日志调用。** 两次 QEMU 启动中使用的 `airi_log_append()`、`airi_log_read()` 和 `airi_log_count()` 仍走 17–19。后面改过的启动等待脚本仍会运行这条写入和读回路线。
+
+<!-- append: labs/airios/libc/syscall.c -->
+```c
 
 long airi_log_append(const void *data, size_t bytes) { // 同步记录提交，不等同普通FD写。
     return call3(17, (uintptr_t)data, bytes, 0); // 数据和commit同步后才返回sequence。
@@ -540,6 +556,12 @@ long airi_log_read(unsigned index, void *data, size_t capacity) { // 内核验�
 long airi_log_count(void) { // 只返回数值，不借内核对象。
     return call3(19, 0, 0, 0); // 真实恢复失败保持负错误。
 }
+```
+
+**追加本章的创建与查询。** `airi_pipe(ends, 1)` 把容纳两个整数的数组地址交给调用 20，内核确认这块地址可写后才分配两端。接着调用 21 的 `airi_ready(ends[0])` 将读端 FD 交给内核，空流当前无数据时得到 0，写端还有空位时查询另一端则得到 `AIRI_WRITABLE`。
+
+<!-- append: labs/airios/libc/syscall.c -->
+```c
 
 long airi_pipe(unsigned ends[2], unsigned nonblocking) { // 内核先验证输出再原子创建两个FD。
     return call3(20, (uintptr_t)ends, nonblocking, 0); // 成功后ends[0]读、ends[1]写。
@@ -645,7 +667,7 @@ airi_pipes_elf_start: /* 文件起点。 */
 airi_pipes_elf_end: /* 文件右端。 */
 ```
 
-**更新文件主机检查。** 额外验证回绕、父子端点最后引用、零长度和第五条管道创建失败不泄漏；ASan/UBSan与guest结果分别记录。
+**用以下各段依次重写 `tests/unit/file_test.c`。** 先重现 K24 的 `/seed` 与 `/notes`，让同一文件层继续服从原有的共享偏移和失败处理。该程序在主机上直接调用文件层，能检查 FD 表、环及引用计数。上面的 `pipes` 用户程序则经过系统调用，另外核对两层之间的参数和返回值。
 
 <!-- write: tests/unit/file_test.c -->
 ```c
@@ -696,6 +718,12 @@ int main(void) { // 独立进程，每次建立干净RAM目录。
     airi_fd_close_all(&tables[0], false); // 清全局引用的一部分。
     airi_fd_close_all(&tables[1], false); // 清剩余部分。
     assert(!airi_files_open_count()); // 所有槽均可再次复用。
+```
+
+**追加环和两个端点关闭的检查。** 主机程序从空环开始，与用户程序一样分别写入 64、读出 10、补写 10，再对照 54+10 个字节的顺序。克隆 FD 表后，父亲关闭编号 3，孩子还持有写端，空流返回 `-11`。孩子也关闭编号 3 后，查询出现 `AIRI_READY_HUP`，读取才得到 0。再创建一条新管道，关闭它的最后一个读端，写一个字节返回 `-32`，写零字节则返回 0。
+
+<!-- append: tests/unit/file_test.c -->
+```c
     airi_fd_init(&parent); // 继续用同一文件系统测试管道资源，不重置已有状态。
     unsigned ends[2] = {77, 88}; // 创建失败必须保留输出身份。
     assert(!airi_fd_pipe(&parent, ends, true) && ends[0] == 0 && ends[1] == 3); // 两个最低空FD。
@@ -716,6 +744,12 @@ int main(void) { // 独立进程，每次建立干净RAM目录。
     airi_fd_close_all(&child, false); // 关闭子读端引用，不破坏父。
     airi_fd_close_all(&parent, false); // 最后读端结束，缓冲可复用。
     assert(!airi_files_open_count()); // 两端对象全部归还。
+```
+
+**补上容量耗尽，结束主机程序。** 占满四个环，把输出数组置为 `{77, 88}` 后尝试第五次创建。若返回 `-28` 但这两个值变了，或者打开对象超过八个，说明失败分支已经修改了不该发布的状态。
+
+<!-- append: tests/unit/file_test.c -->
+```c
     airi_fd_init(&parent); // 新会话再建新管道。
     assert(!airi_fd_pipe(&parent, ends, true)); // 旧流字节必须清零丢弃。
     assert(!airi_fd_close(&parent, ends[0])); // 不再存在任何读者。

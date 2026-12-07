@@ -1,6 +1,6 @@
 # L08 · 同一TCP回显负载，分别在同步、就绪和完成处等待
 
-从K33和L07继续。AiriOS的demo已经贯通用户页、文件和块请求，Linux对照需要固定负载才能比较等待位置。本节用完全相同的64条256字节TCP回显，依次运行同步服务器、epoll服务器和io_uring服务器。每种模式只有一条连接、每轮一条在途消息，不把网络epoll与磁盘读取的耗时放进同一个排名。
+L06 的服务器在 `epoll_wait()` 返回以后才去读连接，L07 的程序先提交读取，再从完成记录取回字节数。现在让同一个 Linux 客户做一件相同的事：每次把 256 字节发给服务器，等待回显，确认字节全部相同才发下一条。它依次连接同步服务器、epoll 服务器和 io_uring 服务器，各发 64 次。客户输入和结果核对保持一致，便于跟着一条消息看三种服务器分别在哪里停下来、恢复时得到了什么。
 
 <a id="compare-workload"></a>
 ## 同一个客户先发完再收完，服务器先收完再发完
@@ -161,7 +161,7 @@ int main(void) { fputs("x86-64 Linux and liburing required for comparison.\n",st
 ```
 
 <a id="compare-run"></a>
-## 保存环境和失败，连接恢复后再补运行证据
+## 运行三次回显并核对相同结果
 
 三份结果必须来自实际 Linux，不能拿 guest 的完成队列替代最后一种服务器。本节和 L07 使用相同 liburing 开发依赖，脚本记录内核、编译器、liburing和strace版本。strace -f跟踪客户与服务器，源码send/recv在日志中通常呈现sendto/recvfrom。可在实际Linux上对不带strace的程序另用perf stat观察task-clock、context-switches、cpu-migrations和page-faults；权限失败保留原错误，不自动更改perf策略。此处没有取得perf证据，也没有用猜测值补表。
 
@@ -254,12 +254,12 @@ printf '{"passed":true,"phase":"p6","one_connection":true}\n' > artifacts/result
 ```
 
 
+在有 C 编译器、`pkg-config`、liburing 和 `strace` 的 x86-64 Linux 上，从学习目录运行：
+
 ```sh
-./airios linux-lab --phase p6 # 真实Linux上执行三条相同TCP负载，记录等待路径。
+( cd labs/linux/p6 && sh run.sh )
 ```
 
-2026-10-16 的既有 SSH 连接返回 255，Linux分支编译、依赖和三种服务器运行均未验证，没有实际耗时排名。Mac拒绝分支编译并返回77、Shell语法通过；artifacts/linux-p6/remote.json明确verified=false。连接恢复后重新执行上述命令，只有实际三个COMPARE结果及客户校验都通过，远端状态才变为成功。
+本机运行的三条 `[COMPARE]` 都报告 `messages=64 bytes_each=256 checksum=2088960`，最后得到 `[LINUX_COMPARE_OK]`。这些数来自三次独立的客户和服务器交换。查看实验目录的 `artifacts/compare-syscalls.log`，同步模式在阻塞的 `recvfrom` 中等字节，就绪模式遇到 `recvfrom` 返回 `EAGAIN` 时才用 `epoll_wait` 等连接可推进，完成模式则向环提交接收操作，再等待完成记录中的字节数。三次输出的单次耗时还受到调度影响，本实验用消息数、逐字节比较和校验和核对三条路径。
 
-回看BOSS/Taishan时，先标出当前路径在哪等：线程在系统调用里阻塞、Reactor等FD可推进，还是批量请求已交内核后等身份对应的完成。再找缓冲区归谁、容量满时谁暂停、错误从哪里返回、退出后谁收拢未完成请求。三条路径可以组合在同一个服务里，不需要给整个项目贴一个唯一“同步/异步”的标签。
-
-依据：[Linux epoll](https://man7.org/linux/man-pages/man7/epoll.7.html)、[liburing接口手册](https://github.com/axboe/liburing/tree/master/man)与[TCP socket选项](https://man7.org/linux/man-pages/man7/tcp.7.html)。本节不要求AiriOS实现TCP，也不以回显实验替代L04的存储持久化边界。
+从另一台开发机执行时，可用 `./airios linux-lab --phase p6` 让项目脚本连接个人 Linux 主机。连接失败的原因在 `artifacts/linux-p6/connection.log`。本轮在 Linux 上直接运行了三种模式。

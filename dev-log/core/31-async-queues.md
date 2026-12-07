@@ -436,7 +436,7 @@ bool airi_aio_work(const struct airi_aio_engine *e) { // 用于决定是否需�
 
 ASan/UBSan 另查内存和未定义行为，模型结果支持的是受控时序下的生命周期结论。下一段还需真实设备证明接收与字节往返，两种证据不互相替代。
 
-**新建 `tests/unit/async_test.c`：**
+**新建 `tests/unit/async_test.c`，先写延后完成的块设备。** 一次 `begin()` 从写请求复制 512 字节，记下扇区和操作类型。前两次 `poll()` 返回 1，第三次才读写模型盘。这样测试可以在设备仍持有请求时撤销提交者，也可以在 `drain()` 返回时确认设备已经交还了请求单元。
 
 <!-- write: tests/unit/async_test.c -->
 ```c
@@ -483,6 +483,12 @@ static void drain(void) { // 模型有固定两次pending，服务预算必须�
     }
     assert(!device.pending); // 没有owner也要结束后端借用。
 }
+```
+
+**追加测试入口，在四条请求尚未完成时试着提交第五条。** 第 30 号请求向模型盘的 100 号扇区写一份可比较的模式。接着提交 FLUSH、读回和越界读，四条占满软件提交位置。另一个 owner 虽然有自己的完成容量，其请求仍被全局队列拒绝。设备第一次另返回一次忙，引擎须保留已经排了队的第一条，供下轮重试。
+
+<!-- append: tests/unit/async_test.c -->
+```c
 int main(void) { // host只验证明确模型，真设备由独立guest演示。
     struct airi_aio_backend backend = {&device, begin, poll}; // 绑定延后完成模型。
     assert(!airi_aio_init(&engine, &backend, 100, 16)); // 固定可访问模型扇区。
@@ -506,6 +512,12 @@ int main(void) { // host只验证明确模型，真设备由独立guest演示。
     device.busy_once = true; // 第一次后端忙不应丢最早SQ项。
     assert(!airi_aio_pump(&engine) && !device.pending && airi_aio_work(&engine)); // 所有请求仍可推进。
     drain(); // 设备完成不等于用户已收集。
+```
+
+**追加完成收取及失败读。** 设备收到三条请求，越界读由引擎直接形成错误记录。四条完成没被读掉以前，虽然提交位置已空，原 owner 仍不能提交第五条请求或取用忙缓冲。用 cookie 30、10、20、40 对照各自的返回值。收取后可重新使用 cookie 20；第二次读让设备返回 `-5`，注册缓冲应当仍保留第一次读到的模式。
+
+<!-- append: tests/unit/async_test.c -->
+```c
     assert(device.begins == 3); // 越界请求没有访问设备，其他三条真实进入后端。
     assert(airi_aio_buffer_free(&engine, 1, writer) == -16 && airi_aio_buffer_get(&engine, 1, reader, output, 1) == -16); // CQ未收集前仍BUSY。
     assert(airi_aio_submit(&engine, 1, AIRI_IO_FLUSH, 0, 0, 50) == -11); // SQ已空，四个CQ信用仍占用。
@@ -525,6 +537,12 @@ int main(void) { // host只验证明确模型，真设备由独立guest演示。
     drain(); // 真实模型延后路径后才有错误结果。
     assert(!airi_aio_pop(&engine, 1, &completion) && completion.result == -5); // 不是把提交返回0误当I/O成功。
     assert(!airi_aio_buffer_get(&engine, 1, reader, output, 512) && !airi_memcmp(pattern, output, 512)); // 失败读不覆盖上次已知内容。
+```
+
+**追加资源撤销和归还。** 让 cookie 60 进入设备，再对 owner 1 执行 `airi_aio_reset()`。新的 owner 1 在复用过的池槽里放入 `new`，旧请求完成后只归还旧请求的设备位置。再次尝试时，直接关闭 owner 1，让 owner 2 写入 `foreign`；这次旧完成也不能写进新缓冲或发布到新完成队列。收尾再依次借尽八个 owner 和三十二个注册缓冲，验证两种容量边界。
+
+<!-- append: tests/unit/async_test.c -->
+```c
     assert(!airi_aio_submit(&engine, 1, AIRI_IO_READ, reader, 100, 60)); // 让旧轮次真正ACTIVE后再关闭。
     assert(!airi_aio_pump(&engine) && device.pending); // 后端已经借请求单元，不能提前复用它。
     assert(!airi_aio_submit(&engine, 1, AIRI_IO_FLUSH, 0, 0, 61)); // 此排队项在reset时可以取消。
@@ -577,7 +595,7 @@ service 用长期静态 engine，避免把几十 KiB 固定池放进 16 KiB 任�
 
 当前后端最多一个在途位置，四条按提交顺序串行执行。cookie 仍明确记录身份，不能由此宣称已实现硬件乱序、并行队列或性能提升。只读或隔离设备会明确跳过写读演示；用户接口下的错误完成接下一章。
 
-**新建 `kernel/io/service.c`：**
+**新建 `kernel/io/service.c`，先接上真实后端并备份第 256 扇区。** `begin()` 和 `poll()` 把请求转过 K30 的块设备边界，固定的 `engine` 自己保存提交单元和注册缓冲。只读或已隔离的设备在演示入口提前退出。可写设备才先用同步读取得原扇区的 512 字节，保存到 `before` 供收尾恢复。
 
 <!-- write: kernel/io/service.c -->
 ```c
@@ -606,6 +624,12 @@ void airi_async_demo(void) { // 先在内核独立证明队列，再接用户系
         airi_panic("cannot preserve async scratch sector"); // 不用未知备份覆盖设备。
     for (unsigned i = 0; i < 512; ++i) // 可辨认实际写入。
         pattern[i] = (uint8_t)(i * 29u + 5u); // 非零重复模式。
+```
+
+**追加四次提交和设备推进。** 先把 `pattern` 放进 `writer`，再以第 30 号请求借出这个缓冲。四次提交成功时，尚未进入下面的 `airi_aio_pump()`。之后每当外层再次调用 `pump()`，引擎才会开始新的请求，或者收取设备已经完成的那一项。退回到启动演示的等待循环时，两项动作各自仍然有界。
+
+<!-- append: kernel/io/service.c -->
+```c
     long writer = airi_aio_buffer_alloc(&engine, 7001), reader = airi_aio_buffer_alloc(&engine, 7001), error_buffer = airi_aio_buffer_alloc(&engine, 7001); // 三个独立代数句柄。
     if (writer < 0 || reader < 0 || error_buffer < 0 || airi_aio_buffer_put(&engine, 7001, (uint64_t)writer, pattern, 512)) // 先初始化可修改的IDLE缓冲。
         airi_panic("cannot prepare async buffers"); // 不提交未初始化内容。
@@ -619,6 +643,12 @@ void airi_async_demo(void) { // 先在内核独立证明队列，再接用户系
         if (airi_aio_work(&engine)) // 下一次服务需要等待设备或PIT进展。
             __asm__ volatile("sti; hlt" ::: "memory"); // 这里只是启动演示的等待策略，不属于submit/pump接口。
     }
+```
+
+**追加收取结果和扇区恢复。** `airi_aio_work()` 已为假时，四份完成仍留给 owner 7001。先确认它还不能再次提交，之后从完成记录里找回 cookie 20，对照读缓冲句柄和 512 字节结果。收取全部四项后，才用 `airi_aio_buffer_get()` 取出读到的模式，再写回并同步 `before`。
+
+<!-- append: kernel/io/service.c -->
+```c
     if (airi_aio_submit(&engine, 7001, AIRI_IO_FLUSH, 0, 0, 50) != -11 || airi_aio_buffer_free(&engine, 7001, (uint64_t)writer) != -16) // SQ已空但四个CQ信用仍占用，buffer仍BUSY。
         airi_panic("uncollected CQ released resources too early"); // 硬件完成不等于调用者已收集。
     unsigned seen = 0; // 按cookie核对，不按返回位置猜请求。

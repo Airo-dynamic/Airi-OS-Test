@@ -271,20 +271,16 @@ printf '{"passed":true,"phase":"p5-uring","registered_buffers":false}\n' > artif
     parser.add_argument('--graphics', action='store_true', help='explicitly enable the optional desktop')  # 默认 False，不读取图形目录。
 ```
 
-## 运行并区分预期结果与实际验证状态
+## 运行后按 cookie 找齐五条读取结果
 
-全部编辑完成后，在学习目录根运行下面命令。既有执行器默认连接个人主机 `airi@ssh.airi-dynamic.top`，在登录目录下使用 `AiriOS-labs/p5-uring`，将本章两份文件传入后执行脚本，再取回版本、提交数量和 CQ 记录。本机仍需要已配置的非交互 SSH/scp，远端需要前面脚本检查的工具和内核支持；连接失败时还没有进入 Linux 编译。
+全部编辑完成后，在有 `liburing`、`pkg-config` 和 `strace` 的 x86-64 Linux 上，从学习目录进入实验再运行。程序输出与系统调用日志都在该实验的 `artifacts` 中。
 
 ```sh
-./airios linux-lab --phase p5-uring # 编译实际Linux分支并取回SQ/CQ、错误与版本记录。
+( cd labs/linux/p5-uring && sh run.sh )
 ```
 
-可用环境中，五条 URING_CQ 应分别关联 cookie100–104，结果依身份为 `512、512、512、6、−EBADF`，行的出现次序由实际内核决定。URING_SUBMIT 的 accepted/cumulative 记录提交数量，CQ 的 result 记录实际操作结果。cookie900 的同步成功 0 会被程序核对，但这段实现没有单独打印一条 FSYNC 完成行；最后的 LINUX_URING_OK 才表示它也已收取并核对。若连接、依赖、策略或等待失败，沿保存的阶段状态定位。
+本机使用 liburing 2.15。第一次提交接受五项，其中 cookie 104 最早返回 `-9`，其余随后陆续完成。按身份核对，100、101、102 三项各返回 512，103 从文件末尾前只取得六字节。第二次提交接受一项，同步的 cookie 900 返回 0，直到程序核对此结果才打印 `[LINUX_URING_OK] reads=3 short_eof=6 error=-EBADF fsync=0`。提交日志中的 `accepted=5` 只能说明五项已经交给内核，每个请求的结果还要从 CQ 记录里取。
 
-2026-10-16 的既有记录中 SSH 返回 255，Linux 分支、liburing 依赖、内核支持和 CQ 运行均未验证。Mac 当时编译了拒绝分支，执行返回 77，并通过脚本语法检查；失败记录保存在 `artifacts/linux-p5-uring/remote.json` 和 `connection.log`。这份历史记录没有对应的 CQ 输出。
+在非 Linux 开发机上，可以从根目录用 `./airios linux-lab --phase p5-uring` 经过 SSH 执行同一脚本。远端日志和连接诊断回到 `artifacts/linux-p5-uring`。本轮验证走本机路径。若编译前提示缺少工具，先看脚本打印的依赖名；若 `io_uring` 初始化返回 77，查程序日志中的内核或策略错误；若等待超时，从 `URING_SUBMIT` 和已有的 `URING_CQ` 确认还有哪一项未收取。
 
-2026-10-27 重新执行上面的统一入口，SSH 已连接个人 Linux 主机，脚本在工具检查处报告 `Missing strace` 并返回 77。统一执行器取回的结果仍为 passed=false、verified=false；程序尚未编译，也未建立队列。补齐该工具后可重跑同一命令，上面的 CQ 数值仍是需要核对的预期。
-
-回到 BOSS 的批量读取，关联目标页、长度与错误依靠每条请求自己的身份；部分提交以后还要辨认哪些已经交出、哪些仍未提交。超时、退出或取消不能单独证明内核再不会访问缓冲，回收依据具体接口的完成语义。AiriOS 请求副本将退出后的设备目标与用户页分开，代价是复制和固定容量；Linux 本例则由应用保留普通数组，不能混称固定缓冲注册。
-
-接口依据：[liburing 提交手册](https://github.com/axboe/liburing/blob/master/man/io_uring_submit.3)、[读请求准备](https://github.com/axboe/liburing/blob/master/man/io_uring_prep_read.3)、[有界 CQ 等待](https://github.com/axboe/liburing/blob/master/man/io_uring_wait_cqe_timeout.3)、[完成槽消费](https://github.com/axboe/liburing/blob/master/man/io_uring_cqe_seen.3)与 [Linux io_uring](https://man7.org/linux/man-pages/man7/io_uring.7.html)。库版本以实际环境文件为准，master 链接用于接口说明，不代表已锁定并运行该版本。
+五个读数组一直由应用保留。一个等待回合超时，程序仍需按照提交和完成的状态决定什么时候可以归还缓冲。K31、K32 的内核请求也遵循同样的寿命要求，但它们交给设备的是内核持有的副本，因此可以在用户映像消失后再完成设备收取。
